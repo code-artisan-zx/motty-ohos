@@ -1,0 +1,11 @@
+{
+  "app": {
+    // 🔴 bundleName 与签名 profile 强绑定：改这里必须同步重新生成签名材料。
+    "bundleName": "com.motty.ohos",
+    "vendor": "motty",
+    "versionCode": 520,
+    "versionName": "0.5.20",
+    "icon": "$media:layered_image",
+    "label": "$string:app_name"
+  }
+}

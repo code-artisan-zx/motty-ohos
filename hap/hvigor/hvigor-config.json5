@@ -1,0 +1,13 @@
+{
+  "modelVersion": "7.26.8",
+  "properties": {
+    // HAP 内原生库压缩等级（fast|standard|ultimate → zip level 1|5|9）。
+    // 与同类项目一致：开启后 native 库显著变小（代价是安装时一次解压）。
+    // ⚠️ 改完必须清 entry/build（或 .hvigor）再构建，否则增量判定会复用旧 merged profile。
+    "ohos.pack.compressLevel": "standard"
+  },
+  "dependencies": {
+  },
+  "execution": {
+  }
+}

@@ -1,0 +1,256 @@
+diff --git a/internal/workbench/agent_import.go b/internal/workbench/agent_import.go
+index 4939d818..51bac63e 100644
+--- a/internal/workbench/agent_import.go
++++ b/internal/workbench/agent_import.go
+@@ -76,11 +76,11 @@ func agentImportJSON(text string) []byte {
+ func (state *State) clickImportAgent(id gfx.ID) {
+ 	switch id {
+ 	case hitImportAgentCopy:
+-		if err := state.options.SetClipboardText(agentImportPrompt); err != nil {
+-			state.showActionFailure(state.messages.Tools.ImportAgent, err, state.messages.ActionFeedback.ClipboardFailed)
+-			return
+-		}
+-		state.showActionInfo(state.messages.Tools.ImportAgent, state.messages.Tools.ImportAgentCopied)
++		// OHOS-PATCH(0003): browsers can only write the clipboard asynchronously
++		// (navigator.clipboard.writeText returns a Promise); use the async path.
++		state.writeClipboardText(agentImportPrompt, func() {
++			state.showActionInfo(state.messages.Tools.ImportAgent, state.messages.Tools.ImportAgentCopied)
++		}, nil)
+ 	case hitImportAgentPaste:
+ 		state.importAgentClipboard()
+ 	case hitImportAgentFile:
+@@ -95,8 +95,20 @@ func (state *State) clickImportAgent(id gfx.ID) {
+ // A clipboard that holds anything else keeps the dialog open with a warning, so
+ // the person can go back to the agent.
+ func (state *State) importAgentClipboard() {
+-	m := state.messages.Tools
++	// OHOS-PATCH(0003): the browser clipboard is async-only (readText Promise).
++	if read := state.options.ClipboardTextAsync; read != nil {
++		finish := func(text string, err error) { state.finishImportAgentClipboard(text, err) }
++		if err := read(finish); err != nil {
++			finish("", err)
++		}
++		return
++	}
+ 	text, err := state.options.ClipboardText()
++	state.finishImportAgentClipboard(text, err)
++}
++
++func (state *State) finishImportAgentClipboard(text string, err error) {
++	m := state.messages.Tools
+ 	if err != nil {
+ 		state.showActionFailure(m.ImportAgent, err, state.messages.ActionFeedback.ClipboardFailed)
+ 		return
+diff --git a/internal/workbench/host_chrome_js.go b/internal/workbench/host_chrome_js.go
+new file mode 100644
+index 00000000..f2394ff7
+--- /dev/null
++++ b/internal/workbench/host_chrome_js.go
+@@ -0,0 +1,37 @@
++//go:build js && wasm
++
++package workbench
++
++import "syscall/js"
++
++// OHOS-PATCH(0003): the OHOS host loads this web build into ArkWeb and draws
++// its native window buttons over the canvas. Everything here only touches JS
++// globals — never calls back into ArkTS proxy methods synchronously from wasm
++// (that crashes the wasm when done inside a paint/pointer callback). The host
++// reads the globals out of band:
++//   - window.__mottyTitlebarTrailing : trailing inset for the native buttons;
++//   - window.__mottyThemeDark        : app light/dark, so the host colours them;
++//   - window.__mottyAction           : "move" / "max", drained by a page-side
++//     timer that calls window.mottyHost.startMove()/toggleMaximize().
++
++// hostTitlebarTrailing is how much trailing space the host needs for its native
++// window buttons; 0 when not running under an OHOS host.
++func hostTitlebarTrailing() float32 {
++	v := js.Global().Get("__mottyTitlebarTrailing")
++	if v.Type() == js.TypeNumber {
++		return float32(v.Float())
++	}
++	return 0
++}
++
++// hostSetThemeDark publishes the app's dark/light state for the host to poll.
++func hostSetThemeDark(dark bool) bool {
++	js.Global().Set("__mottyThemeDark", dark)
++	return true
++}
++
++// hostRequestAction queues "move" / "max" for the page-side timer to carry out.
++func hostRequestAction(action string) bool {
++	js.Global().Set("__mottyAction", action)
++	return true
++}
+diff --git a/internal/workbench/host_chrome_other.go b/internal/workbench/host_chrome_other.go
+new file mode 100644
+index 00000000..1f3356d6
+--- /dev/null
++++ b/internal/workbench/host_chrome_other.go
+@@ -0,0 +1,11 @@
++//go:build !(js && wasm)
++
++package workbench
++
++// OHOS-PATCH(0003): no host window chrome outside the web build.
++
++func hostTitlebarTrailing() float32 { return 0 }
++
++func hostSetThemeDark(dark bool) bool { return false }
++
++func hostRequestAction(action string) bool { return false }
+diff --git a/internal/workbench/paint.go b/internal/workbench/paint.go
+index 64085ab6..1fb8d746 100644
+--- a/internal/workbench/paint.go
++++ b/internal/workbench/paint.go
+@@ -230,6 +230,24 @@ func (state *State) Paint(canvas *gfx.Canvas, size gfx.Size) {
+ 	state.workspaceCardRegions = state.workspaceCardRegions[:0]
+ 	state.pixelScale, state.snapScale = canvas.PixelScale(), canvas.SnapScale()
+ 	state.titlebarLeading, state.titlebarTrailing = canvas.TitlebarInsets()
++	// OHOS-PATCH(0003): the OHOS host draws its window buttons over the web
++	// canvas; reserve that much at the bar's trailing end so the bar's own
++	// right-side controls stop before the host buttons.
++	if host := hostTitlebarTrailing(); host > state.titlebarTrailing {
++		state.titlebarTrailing = host
++	}
++	// OHOS-PATCH(0003): publish the app's dark/light state as a plain JS global
++	// the host polls (calling back into ArkTS proxy methods from Paint crashes
++	// the wasm). hostSetThemeDark never calls the host synchronously.
++	if state.pal != nil {
++		want := int8(2)
++		if state.pal.dark {
++			want = 1
++		}
++		if state.hostDarkSent != want && hostSetThemeDark(state.pal.dark) {
++			state.hostDarkSent = want
++		}
++	}
+ 	// Motty keeps one central click handler. The event pass of a click names its
+ 	// target here; the handler runs once this paint has returned, outside it,
+ 	// because it may open a native dialog or block. The repaint that follows
+diff --git a/internal/workbench/toolbar_settings.go b/internal/workbench/toolbar_settings.go
+index 6fab276e..51dfe2b2 100644
+--- a/internal/workbench/toolbar_settings.go
++++ b/internal/workbench/toolbar_settings.go
+@@ -29,7 +29,7 @@ type toolbarSpec struct {
+ var toolbarCatalog = [3][]toolbarSpec{
+ 	toolbarWindow: {
+ 		{"transfers", hitTransferCenter, iconTransfer}, {"hosts", hitHostsPanel, iconDirectoryTree}, {"assistant", hitAIToggle, iconBot},
+-		{"local-terminal", hitWindowLocalTerminal, iconTerminal}, {"terminal-only", hitTerminalOnlyToggle, iconSquareTerminal},
++		{"local-terminal", hitWindowLocalTerminal, iconTerminal}, {"grant-folder", hitGrantFolder, iconFolderPlus}, {"terminal-only", hitTerminalOnlyToggle, iconSquareTerminal},
+ 		{"commands", hitCommandPalette, iconSearch},
+ 		{"theme", hitTheme, iconMoon}, {"github", hitGitHub, iconGitHub},
+ 		{"app-navigation", hitAppNavigation, iconPanelsTopLeft}, {"settings", hitWindowSettings, iconSettings},
+@@ -109,7 +109,21 @@ func (prefs *toolbarPreferences) entries(group toolbarGroup) []toolbarEntry {
+ 	if prefs.layouts[group] == nil {
+ 		return toolbarDefaults[group]
+ 	}
+-	return prefs.layouts[group]
++	layout := prefs.layouts[group]
++	// OHOS-PATCH(0003): ensure the folder-grant button shows even for saved layouts.
++	if group == toolbarWindow {
++		found := false
++		for _, entry := range layout {
++			if entry.Key == "grant-folder" {
++				found = true
++				break
++			}
++		}
++		if !found {
++			layout = append(slices.Clone(layout), toolbarEntry{Key: "grant-folder", Enabled: true})
++		}
++	}
++	return layout
+ }
+ 
+ // The upload dropdown already contains folder upload. The standalone
+@@ -284,6 +298,9 @@ func (state *State) toolbarLabel(id gfx.ID) string {
+ 		return m.AIPanel.ToggleTip
+ 	case hitWindowLocalTerminal:
+ 		return m.LocalTerminal
++	// OHOS-PATCH(0003): label for the folder-grant button.
++	case hitGrantFolder:
++		return "授权目录"
+ 	case hitCommandPalette:
+ 		return m.CommandPaletteTitle
+ 	case hitTheme:
+diff --git a/internal/workbench/workbench.go b/internal/workbench/workbench.go
+index 8b1dc918..1ac8bf97 100644
+--- a/internal/workbench/workbench.go
++++ b/internal/workbench/workbench.go
+@@ -48,6 +48,8 @@ var (
+ 	hitSettings                = tree.ID(shellHits, "settings")
+ 	hitWindowSettings          = tree.ID(shellHits, "window-settings")
+ 	hitWindowLocalTerminal     = tree.ID(shellHits, "window-local-terminal")
++	// OHOS-PATCH(0003): toolbar button that asks the host to grant a folder for the local terminal.
++	hitGrantFolder = tree.ID(shellHits, "grant-folder")
+ 	hitSearch                  = tree.ID(shellHits, "search")
+ 	hitConnect                 = tree.ID(shellHits, "connect")
+ 	hitAddHost                 = tree.ID(shellHits, "add-host")
+@@ -1592,6 +1594,13 @@ type State struct {
+ 	// window buttons cover, as the last paint's canvas reported them: none in
+ 	// full screen.
+ 	titlebarLeading, titlebarTrailing float32
++	// OHOS-PATCH(0003): host window-bar drag tracking (web build only).
++	hostBarDown  bool
++	hostBarDownX float32
++	hostBarDownY float32
++	// OHOS-PATCH(0003): last theme sent to the host window buttons (0 unknown,
++	// 1 dark, 2 light) so we only call across the bridge when it changes.
++	hostDarkSent int8
+ 	cellWidth, cellHeight             float32
+ 	// cellPixelWidth and cellPixelHeight are one cell in device pixels as last
+ 	// handed to the screens and shells; see syncCellPixels.
+@@ -3045,6 +3054,9 @@ func (state *State) click(id gfx.ID, feedback bool) {
+ 		state.startElevatedTerminal("")
+ 	case id == hitWindowLocalTerminal || id == hitHostsLocalTerminal:
+ 		state.openLocalTerminal()
++	// OHOS-PATCH(0003): queue a host-side folder picker for the local terminal.
++	case id == hitGrantFolder:
++		hostRequestAction("pickfolder")
+ 	case id == hitReopenLocalTab:
+ 		state.reopenLocalTab()
+ 	case id == hitGitHub:
+@@ -3907,6 +3919,40 @@ func (state *State) Pointer(event gfx.PointerEvent) (outcome gfx.EventResult) {
+ 		}
+ 		return gfx.EventResult{Handled: true}
+ 	}
++	// OHOS-PATCH(0003): the host draws its window buttons over the web canvas.
++	// Blank parts of the window bar drag the host window (after real movement,
++	// like NextDB) and double-click toggles maximize. We only queue the action as
++	// a JS global; a page-side timer carries it out (never call ArkTS from wasm).
++	// hostRequestAction is false outside the web build.
++	if event.Y < windowBarHeight {
++		if event.Kind == gfx.PointerDown && event.Target.IsZero() {
++			if event.ClickCount >= 2 {
++				if hostRequestAction("max") {
++					return gfx.EventResult{Handled: true}
++				}
++			} else {
++				state.hostBarDown = true
++				state.hostBarDownX, state.hostBarDownY = event.X, event.Y
++			}
++		} else if state.hostBarDown {
++			switch event.Kind {
++			case gfx.PointerMove:
++				dx, dy := event.X-state.hostBarDownX, event.Y-state.hostBarDownY
++				if dx < 0 {
++					dx = -dx
++				}
++				if dy < 0 {
++					dy = -dy
++				}
++				if dx+dy >= 4 && hostRequestAction("move") {
++					state.hostBarDown = false
++					return gfx.EventResult{Handled: true}
++				}
++			case gfx.PointerUp, gfx.PointerExit:
++				state.hostBarDown = false
++			}
++		}
++	}
+ 	// A drag owns the pointer from the press it captures to its release: the
+ 	// panes may change size on every motion, and the shells wait for the end.
+ 	switch event.Kind {

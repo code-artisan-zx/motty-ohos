@@ -1,0 +1,11 @@
+# 补丁应用顺序（sync-upstream.sh 按此顺序 git apply -3）
+# 规则：补丁数只允许减，不允许增。新增一条必须在 REGISTRY.md 说明为什么不能外挂。
+#
+# 说明：
+#   - 这里列出的补丁文件尚未全部落地；sync-upstream.sh 对「登记了但文件不存在」
+#     的条目按「待实现」跳过（不计失败）。
+#   - 0001 是当前唯一计划中的「真接缝」（改上游既有行）；其余优先外挂。
+0001-relay-ncp-entry
+0002-ohos-platform-excludes
+0003-web-host-shim
+# 0004-relay-loopback-trust  # 与「宿主随机 token」方案二选一，先留桩，未进 series
