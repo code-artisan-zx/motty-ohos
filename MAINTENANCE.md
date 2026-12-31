@@ -84,7 +84,7 @@ sh build.sh install
    git -C viva fetch origin
    git -C viva checkout "$(git -C viva rev-list -1 --before="$D" origin/main)"
    ```
-   （例：v0.5.21 ↔ viva `09aa431`。缺它会报 `ui.EditorMenu` / `ScrollState.DragContent` / `PageConfig.OnClipboardError` 等未定义。）
+   （例：v0.5.22 ↔ viva `b9897f5`。缺它会报 `ui.EditorMenu` / `ScrollState.DragContent` / `PageConfig.OnClipboardError` 等未定义。）
 4. 跑 `sh tools/check-seams.sh`（接缝数未超阈值）与 `sh tools/check-anchors.sh`（上游契约未变）。
 5. 依次重编 Go 中继（`sh build.sh relay`）、WASM 工作台（`sh build.sh web` + bump `WEB_VERSION`）、HAP，并真机验证。
 
@@ -105,10 +105,10 @@ sh build.sh install
 | 项 | 值 |
 |---|---|
 | 应用显示名 / 包名 | **Motty** / `com.motty.ohos` |
-| 上游锚点 | `t8y2/motty` **v0.5.21**（gitcode 镜像 `https://gitcode.com/t8y2/motty.git`） |
-| 依赖 viva | `vivaui/viva` **09aa431**（与 v0.5.21 同期） |
+| 上游锚点 | `t8y2/motty` **v0.5.22**（gitcode 镜像 `https://gitcode.com/t8y2/motty.git`） |
+| 依赖 viva | `vivaui/viva` **b9897f5**（与 v0.5.22 同期） |
 | 后端形态 | Go `cmd/motty-relay` → `libmotty_relay.so`（NCP 原生子进程） |
 | 前端形态 | `GOOS=js GOARCH=wasm` 工作台（`motty-full.wasm` + `full.html`） |
-| `WEB_VERSION` | **v10**（`hap/entry/src/main/ets/common/backend.ets`） |
-| 应用版本 | **0.5.21 / versionCode 521**（HAP 版本号与上游保持一致，只移植不加功能） |
+| `WEB_VERSION` | **v11**（`hap/entry/src/main/ets/common/backend.ets`） |
+| 应用版本 | **0.5.22 / versionCode 522**（HAP 版本号与上游保持一致，只移植不加功能） |
 | 状态 | 可构建、已真机验证；沉浸式三键、启动转圈、本地终端（粘贴/授权目录）、Agent 复制提示词等已迭代 |

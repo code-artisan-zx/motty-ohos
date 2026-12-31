@@ -23,7 +23,7 @@ const DOMAIN = 0xD0B1;
 const TAG = 'MOTTY-OHOS';
 
 /** 随包 WASM 工作台产物的版本号：换产物必须 bump（解包判据 + 目录名）。 */
-const WEB_VERSION: string = 'v10';
+const WEB_VERSION: string = 'v11';
 /** rawfile 下前端压缩包的名字（zip 内根目录即 full.html / motty-full.wasm …）。 */
 const WEB_ARCHIVE: string = 'webui.zip';
 
