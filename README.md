@@ -6,8 +6,8 @@
 > 不 fork 上游源码。每一条上游改动都是可审计的补丁，上游升级可精确重放。
 
 - 上游项目：<https://github.com/t8y2/motty>
-- 上游锚点：`v0.5.20`（见 `patches/series` 与 `MAINTENANCE.md`）
-- **版本策略：HAP 版本号与上游保持一致（当前 `0.5.20`）；本仓库只做移植，不引入新功能。**
+- 上游锚点：`v0.5.21`（见 `patches/series` 与 `MAINTENANCE.md`）
+- **版本策略：HAP 版本号与上游保持一致（当前 `0.5.21`）；本仓库只做移植，不引入新功能。**
 - 目标平台：HarmonyOS 6.0.2(22)（`arm64-v8a`）
 
 ## 移植思路
@@ -86,7 +86,7 @@ motty-ohos/
 git clone --mirror https://gitcode.com/t8y2/motty.git mirror
 
 # 1) 切上游锚点并重放补丁栈
-sh tools/sync-upstream.sh v0.5.20
+sh tools/sync-upstream.sh v0.5.21
 
 # 2) 接缝 / 契约审计
 sh tools/check-seams.sh
@@ -103,7 +103,7 @@ sh build.sh sign         # 签名（需自备签名材料）
 ## 发布
 
 - 安装包（HAP）通过 **GitHub Releases** 提供；仓库只放源码，**不提交** `libmotty_relay.so`、`webui.zip`、HAP 等构建产物。
-- HAP 版本号与上游版本保持一致（当前 `0.5.20`）。
+- HAP 版本号与上游版本保持一致（当前 `0.5.21`）。
 
 ## 许可
 
