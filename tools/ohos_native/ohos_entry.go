@@ -215,6 +215,9 @@ func vivaohosSetWindowActionSink(fn unsafe.Pointer) { ohoshost.SetWindowActionSi
 //export vivaohosSetMaximized
 func vivaohosSetMaximized(maximized C.int32_t) { ohoshost.SetMaximized(maximized != 0) }
 
+//export vivaohosSetMinimized
+func vivaohosSetMinimized(minimized C.int32_t) { ohoshost.SetMinimized(minimized != 0) }
+
 //export vivaohosSetScale
 func vivaohosSetScale(scale C.double) { ohoshost.SetDisplayScale(float64(scale)) }
 

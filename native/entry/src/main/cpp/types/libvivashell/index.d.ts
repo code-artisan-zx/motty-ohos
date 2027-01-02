@@ -33,5 +33,8 @@ export const lastError: () => string;
 /** 状态栏图标左键点击。 */
 export const statusBarClick: () => void;
 
+/** 主窗口最小化状态变化（含从任务栏/图标还原）。 */
+export const setMinimized: (minimized: number) => void;
+
 /** 状态栏右键菜单项点击（menuCode）。 */
 export const statusBarMenu: (code: string) => void;

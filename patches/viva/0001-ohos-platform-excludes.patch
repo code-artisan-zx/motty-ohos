@@ -1,3 +1,19 @@
+diff --git a/app/application.go b/app/application.go
+index 195e822..0b9b51c 100644
+--- a/app/application.go
++++ b/app/application.go
+@@ -379,6 +379,11 @@ func (application *Application) OpenWindow(config Config, canvas *gfx.Canvas) (*
+ 		window.minimized.Store(minimized)
+ 		if minimized {
+ 			window.active.Store(false)
++		} else {
++			// A window the window manager reports as no longer minimized is on
++			// screen again; clear Hide's bookkeeping when the user restores it
++			// from the dock/taskbar instead of through Show.
++			window.hidden.Store(false)
+ 		}
+ 		if onMinimize != nil {
+ 			onMinimize(minimized)
 diff --git a/app/backend_linux.go b/app/backend_linux.go
 index 35f7587..36e0d2a 100644
 --- a/app/backend_linux.go

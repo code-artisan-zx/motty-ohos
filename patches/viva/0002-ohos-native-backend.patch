@@ -1008,10 +1008,10 @@ index 0000000..8bd02a8
 +}
 diff --git a/internal/platform/ohos/host.go b/internal/platform/ohos/host.go
 new file mode 100644
-index 0000000..0f90058
+index 0000000..08b2d1d
 --- /dev/null
 +++ b/internal/platform/ohos/host.go
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,123 @@
 +package ohos
 +
 +/*
@@ -1080,6 +1080,32 @@ index 0000000..0f90058
 +		if err == nil {
 +			w.showFrame(frame)
 +		}
++	}
++}
++
++// SetMinimized is called by the host when the native window changes its
++// minimized state (including a restore from the dock/taskbar).
++func SetMinimized(minimized bool) {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		return
++	}
++	app.post(func() {
++		if w := app.windowByID(0); w != nil {
++			w.setMinimized(minimized)
++		}
++	})
++}
++
++func (w *window) setMinimized(minimized bool) {
++	if w.minimized == minimized {
++		return
++	}
++	w.minimized = minimized
++	if w.cfg.OnMinimize != nil {
++		w.cfg.OnMinimize(minimized)
 +	}
 +}
 +
@@ -2105,10 +2131,10 @@ index 0000000..33b17ea
 +}
 diff --git a/internal/platform/ohos/ohos.go b/internal/platform/ohos/ohos.go
 new file mode 100644
-index 0000000..9c23813
+index 0000000..432a49b
 --- /dev/null
 +++ b/internal/platform/ohos/ohos.go
-@@ -0,0 +1,638 @@
+@@ -0,0 +1,639 @@
 +// Package ohos is the HarmonyOS platform backend of Viva.
 +//
 +// 状态：slice A2+ —— 单窗口后端，已实现 Vulkan/CPU 光栅呈现、OHOS 文本光栅、
@@ -2364,6 +2390,7 @@ index 0000000..9c23813
 +	textInput    platform.TextInput
 +	textBg       uint32
 +	maximized    bool
++	minimized    bool
 +
 +	moveDragArmed   bool
 +	moveDragX       float32
@@ -4977,10 +5004,10 @@ index 0000000..599ba22
 +}
 diff --git a/ohoshost/ohoshost.go b/ohoshost/ohoshost.go
 new file mode 100644
-index 0000000..a60fea3
+index 0000000..669ab01
 --- /dev/null
 +++ b/ohoshost/ohoshost.go
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,75 @@
 +// Package ohoshost re-exports the HarmonyOS platform backend entry points for
 +// applications outside the viva module (which cannot import viva/internal).
 +package ohoshost
@@ -5016,6 +5043,7 @@ index 0000000..a60fea3
 +func SetHostCallSink(fn unsafe.Pointer) { ohos.SetHostCallSink(fn) }
 +func SetWindowActionSink(fn unsafe.Pointer) { ohos.SetWindowActionSink(fn) }
 +func SetMaximized(maximized bool) { ohos.SetMaximized(maximized) }
++func SetMinimized(minimized bool) { ohos.SetMinimized(minimized) }
 +func SetAppearance(dark bool) { ohos.SetAppearance(dark) }
 +func SetDisplayScale(scale float64) { ohos.SetDisplayScale(scale) }
 +func SetLogger(fn func(format string, args ...any)) { ohos.SetLogger(fn) }

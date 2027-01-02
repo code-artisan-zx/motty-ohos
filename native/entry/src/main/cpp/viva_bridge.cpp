@@ -53,6 +53,7 @@ using TextInputValueFn = char *(*)(int32_t window_id);
 using TextInputEventFn = void (*)(int32_t kind, char *value, int32_t sel_start, int32_t sel_end, char *preview, int32_t preview_offset, int32_t window_id);
 using SetWindowActionSinkFn = void (*)(void *fn);
 using SetMaximizedFn = void (*)(int32_t maximized);
+using SetMinimizedFn = void (*)(int32_t minimized);
 using SetHostCallSinkFn = void (*)(void *fn);
 using SetAppearanceFn = void (*)(int32_t dark);
 using A11yCountFn = int32_t (*)(void);
@@ -88,6 +89,7 @@ struct GoLib {
     TextInputEventFn text_event = nullptr;
     SetWindowActionSinkFn set_window_sink = nullptr;
     SetMaximizedFn set_maximized = nullptr;
+    SetMinimizedFn set_minimized = nullptr;
     SetHostCallSinkFn set_host_call_sink = nullptr;
     SetAppearanceFn set_appearance = nullptr;
     A11yCountFn a11y_count = nullptr;
@@ -513,6 +515,7 @@ bool EnsureGoLib() {
     g_lib.text_event = reinterpret_cast<TextInputEventFn>(dlsym(h, "vivaohosTextInputEvent"));
     g_lib.set_window_sink = reinterpret_cast<SetWindowActionSinkFn>(dlsym(h, "vivaohosSetWindowActionSink"));
     g_lib.set_maximized = reinterpret_cast<SetMaximizedFn>(dlsym(h, "vivaohosSetMaximized"));
+    g_lib.set_minimized = reinterpret_cast<SetMinimizedFn>(dlsym(h, "vivaohosSetMinimized"));
     g_lib.set_host_call_sink = reinterpret_cast<SetHostCallSinkFn>(dlsym(h, "vivaohosSetHostCallSink"));
     g_lib.set_appearance = reinterpret_cast<SetAppearanceFn>(dlsym(h, "vivaohosSetAppearance"));
     g_lib.a11y_count = reinterpret_cast<A11yCountFn>(dlsym(h, "vivaohosA11yCount"));
@@ -1036,6 +1039,20 @@ napi_value SetMaximized(napi_env env, napi_callback_info info) {
     return result;
 }
 
+/* setMinimized(minimized: number) */
+napi_value SetMinimized(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t minimized = ReadInt(env, argc > 0 ? args[0] : nullptr, 0);
+    if (g_lib.set_minimized != nullptr) {
+        g_lib.set_minimized(minimized);
+    }
+    napi_value result = nullptr;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
 /* hostReply(id: number, status: number, payload: string) */
 napi_value HostReply(napi_env env, napi_callback_info info) {
     size_t argc = 3;
@@ -1155,6 +1172,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"textInputEvent", nullptr, TextInputEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setHostHandler", nullptr, SetHostHandler, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setMaximized", nullptr, SetMaximized, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setMinimized", nullptr, SetMinimized, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"hostReply", nullptr, HostReply, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setAppearance", nullptr, SetAppearance, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setA11yContent", nullptr, SetA11yContent, nullptr, nullptr, nullptr, napi_default, nullptr},

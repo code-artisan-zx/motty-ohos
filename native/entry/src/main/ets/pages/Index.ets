@@ -1253,6 +1253,7 @@ struct Index {
         this.windowMaximized = status === window.WindowStatusType.MAXIMIZE ||
           status === window.WindowStatusType.FULL_SCREEN;
         nativeShell.setMaximized(this.windowMaximized ? 1 : 0);
+        nativeShell.setMinimized(status === window.WindowStatusType.MINIMIZE ? 1 : 0);
       } catch (e) {
         hilog.warn(DOMAIN, TAG, 'getWindowStatus 失败：%{public}s', String(e));
       }
@@ -1264,6 +1265,7 @@ struct Index {
             this.windowMaximized = maximized;
             nativeShell.setMaximized(maximized ? 1 : 0);
           }
+          nativeShell.setMinimized(status === window.WindowStatusType.MINIMIZE ? 1 : 0);
         });
       } catch (e) {
         hilog.warn(DOMAIN, TAG, '监听 windowStatusChange 失败：%{public}s', String(e));
