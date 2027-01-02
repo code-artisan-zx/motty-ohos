@@ -1,0 +1,6 @@
+{
+  "modelVersion": "7.26.8",
+  "description": "viva-ohos spike：Viva 的 HarmonyOS 后端可行性验证（XComponent + NAPI + Go c-shared + Vulkan）",
+  "dependencies": {},
+  "devDependencies": {}
+}

@@ -1,0 +1,5 @@
+# viva 鸿蒙适配补丁栈（按顺序 git apply -3 到 vivaui/viva 锚点 7b79a3e）
+0001-ohos-platform-excludes
+0002-ohos-native-backend
+0003-ohos-app-wiring
+0004-ohos-spike

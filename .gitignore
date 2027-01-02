@@ -1,52 +1,32 @@
-# motty-ohos · 忽略规则
-#
-# 原则：只存"重建/追溯所必需"的东西。
+# motty-ohos · 忽略规则（仅原生 Viva 路线）
 
-# ---- 上游镜像与工作树（可随时从 github 重建，几十~上百 MB，绝不入库）----
+# ---- 上游镜像 / 工作树 / viva（按脚本重建，不入库）----
 /mirror/
 /work/
-
-# ---- viva（motty 的 UI 框架，go.mod replace ../viva；独立仓库，按上游说明 clone 到此处）----
 /viva/
 
 # ---- 构建产物 ----
-/target/
 /build/
 /dist-*/
 *.log
-
-# ---- 工具链缓存与一次性产物 ----
 /.cache/
 /.tmp/
-
-# ---- Go 中继 .so（由 tools/build-relay-cshared.sh 重建）----
-/hap/entry/libs/
-
-# ---- 交付包（可重建）----
 /release/
 
-# ---- HarmonyOS / hvigor 工程生成物 ----
-.hvigor/
-.cxx/
-node_modules/
-oh_modules/
-/hap/entry/build/
-/hap/build/
-/hap/entry/.cxx/
-/hap/.bitfun/
-/hap/.clang-tidy
-
-# ---- 签名材料：绝不入库 ----
-/signing/
-# 真实签名配置（由 build-profile.example.json5 复制并填写）；example 入库存档
-/hap/build-profile.json5
-
-# ---- 前端产物（由 build.sh web 重建；体积大，不入库）----
-/hap/entry/src/main/resources/rawfile/webui.zip
-
-# ---- 同步报告（每次 sync 重写，不入库）----
-/patches/.last-sync.txt
+# ---- 原生 Viva HAP 工程（native/）产物与本地签名配置 ----
+/native/.hvigor/
+/native/.cxx/
+/native/build/
+/native/entry/.cxx/
+/native/entry/build/
+/native/entry/libs/
+/native/entry/oh_modules/
+/native/oh_modules/
+/native/build-profile.json5
 
 # ---- Python 缓存 ----
 __pycache__/
 *.pyc
+
+# ---- 同步报告 ----
+/patches/.last-sync.txt

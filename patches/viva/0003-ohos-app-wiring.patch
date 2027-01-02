@@ -1,0 +1,290 @@
+diff --git a/app/backend_ohos.go b/app/backend_ohos.go
+new file mode 100644
+index 0000000..a596041
+--- /dev/null
++++ b/app/backend_ohos.go
+@@ -0,0 +1,26 @@
++//go:build linux && ohos
++
++package app
++
++import (
++	"github.com/vivaui/viva/internal/platform"
++	ohosplatform "github.com/vivaui/viva/internal/platform/ohos"
++)
++
++func runNative(config platform.Config) error {
++	return runNativeApplication(func(application platform.Application) error {
++		_, err := application.OpenWindow(config)
++		return err
++	})
++}
++
++// prepareNativeGraphics prepares nothing here: the window makes its graphics
++// device when it opens.
++func prepareNativeGraphics() (release func()) { return func() {} }
++
++func runNativeApplication(start platform.ApplicationStart) error {
++	return ohosplatform.RunDesktop(start)
++}
++
++// HarmonyOS 的第一版后端没有实现任何桌面外壳能力。
++func windowShellCapabilities() Capability { return 0 }
+diff --git a/app/platform_ohos.go b/app/platform_ohos.go
+new file mode 100644
+index 0000000..d3e656a
+--- /dev/null
++++ b/app/platform_ohos.go
+@@ -0,0 +1,5 @@
++//go:build linux && ohos
++
++package app
++
++func currentPlatform() Platform { return PlatformHarmonyOS }
+diff --git a/app/system_ohos.go b/app/system_ohos.go
+new file mode 100644
+index 0000000..b21acfa
+--- /dev/null
++++ b/app/system_ohos.go
+@@ -0,0 +1,241 @@
++//go:build linux && ohos
++
++package app
++
++// 鸿蒙（HarmonyOS）的系统集成层。
++//
++// 目前只把「文字引擎」接上（native_drawing 测量 + 光栅）；其余系统能力先按
++// 「不支持」返回，让上层走降级路径（不崩、返回 ErrUnsupported）。
++// 每一项的实现在后续里程碑里逐个补齐：
++//   - 剪贴板（Pasteboard）、输入法/软键盘、文件选择器；
++//   - 通知、声音、启动外部链接、最近文档；
++//   - 免休眠、锁键、全局快捷键、URL scheme 注册；
++//   - 字体族枚举、外观（深浅色）跟随、加密存储（SecretStore）。
++
++import (
++	"errors"
++	"fmt"
++	"os"
++
++	"github.com/vivaui/viva/gfx"
++	ohosplatform "github.com/vivaui/viva/internal/platform/ohos"
++)
++
++func ohosFileFilters(filters []FileFilter) []ohosplatform.FileFilter {
++	out := make([]ohosplatform.FileFilter, len(filters))
++	for i, filter := range filters {
++		out[i] = ohosplatform.FileFilter{Name: filter.Name, Pattern: filter.Pattern}
++	}
++	return out
++}
++
++func ohosPickerError(err error) error {
++	if err == nil {
++		return nil
++	}
++	if errors.Is(err, ohosplatform.ErrCanceled) {
++		return ErrCanceled
++	}
++	return err
++}
++
++func nativeReduceMotion() bool { return false }
++
++// nativeTextEngine 接 internal/platform/ohos 的实现（native_drawing 测量/光栅）。
++func nativeTextEngine() gfx.TextEngine { return ohosplatform.TextEngine() }
++
++func nativePreferredLanguages() []string { return languagesFromEnvironment(os.Getenv) }
++
++func nativeClipboardText() (string, error) { return ohosplatform.NativeClipboardText() }
++func nativeSetClipboardText(value string) error {
++	return ohosplatform.SetNativeClipboardText(value)
++}
++func nativeSetClipboardTextWithSequence(value string) (uint32, error) {
++	if err := ohosplatform.SetNativeClipboardText(value); err != nil {
++		return 0, err
++	}
++	return ohosplatform.ClipboardChangeCount(), nil
++}
++func nativeHasClipboardImage() bool                              { return false }
++func nativeClipboardImagePNG() ([]byte, error)                   { return nil, ErrUnsupported }
++func nativeSetClipboardImage([]byte) error                       { return ErrUnsupported }
++func nativeSetClipboardImageWithSequence([]byte) (uint32, error) { return 0, ErrUnsupported }
++func nativeClipboardFiles() ([]string, error)                    { return nil, ErrUnsupported }
++func nativeSetClipboardFiles([]string) error                     { return ErrUnsupported }
++func nativeSetClipboardFilePromises([]FilePromise, func()) error { return ErrUnsupported }
++func nativeOnClipboardChange(func()) error                       { return ErrUnsupported }
++func nativeClipboardSequence() uint32 { return ohosplatform.ClipboardChangeCount() }
++func nativeSetClipboardHTML(html, alt string) error              { return ErrUnsupported }
++func nativeSetSensitiveClipboardText(string) (func() (bool, error), error) {
++	return nil, ErrUnsupported
++}
++
++func clipboardSensitiveCapability() Capability { return 0 }
++
++func nativeSetPrimarySelection(string) error  { return ErrUnsupported }
++func nativePrimarySelection() (string, error) { return "", ErrUnsupported }
++
++func nativeSetCursor(Cursor) error                { return ErrUnsupported }
++func nativeSetCursorImage(*gfx.CursorImage) error { return ErrUnsupported }
++
++func nativeOpenFiles(options OpenFileOptions) ([]string, error) {
++	paths, err := ohosplatform.OpenFiles(options.Title, options.InitialDirectory, ohosFileFilters(options.Filters), options.AllowMultiple)
++	return paths, ohosPickerError(err)
++}
++
++func nativeOpenDirectories(options OpenDirectoryOptions, multiple bool) ([]string, error) {
++	paths, err := ohosplatform.OpenDirectories(options.Title, options.InitialDirectory, multiple)
++	return paths, ohosPickerError(err)
++}
++
++func nativeSaveFile(options SaveFileOptions) (string, error) {
++	path, err := ohosplatform.SaveFile(options.Title, options.SuggestedName, options.DefaultExtension, ohosFileFilters(options.Filters))
++	return path, ohosPickerError(err)
++}
++func nativeSaveFileWithCheckbox(SaveFileOptions, SaveFileCheckbox) (SaveFileSelection, error) {
++	return SaveFileSelection{}, ErrUnsupported
++}
++
++func nativeOpenURL(target string) error { return ohosplatform.OpenURL(target) }
++func nativeRevealPath(path string) error { return ohosplatform.RevealPath(path) }
++func nativeOpenInBrowser(target string) error { return ohosplatform.OpenURL(target) }
++func nativeOpenWith(_, _ string) error              { return ErrUnsupported }
++func nativeMoveToTrash(string) (string, error)      { return "", ErrUnsupported }
++func nativeAddRecentDocument(string) error          { return ErrUnsupported }
++func nativeRegisterGlobalShortcutWithResult(GlobalShortcut, func(), func(GlobalShortcutResult)) (func(), error) {
++	return nil, ErrUnsupported
++}
++func nativePreventSleep(name string) (func(), error) {
++	release, err := ohosplatform.KeepAwake(name)
++	if err != nil {
++		return nil, ErrSleepPreventionUnavailable
++	}
++	return release, nil
++}
++func nativeLockKeys() gfx.LockKeys { return ohosplatform.LockKeys() }
++
++func nativePlaySystemSound(sound SystemSound) error {
++	return ohosplatform.PlaySystemSound(int(sound))
++}
++
++func nativeSendNotification(notification Notification) error {
++	return ohosplatform.SendNotification(notification.Title, notification.Body)
++}
++
++func nativeStoreSecret(service, account string, secret []byte) error {
++	if err := ohosplatform.StoreSecret(service, account, secret); err != nil {
++		return fmt.Errorf("%w: %v", ErrSecretStoreUnavailable, err)
++	}
++	return nil
++}
++
++func nativeLoadSecret(service, account string) ([]byte, error) {
++	data, err := ohosplatform.LoadSecret(service, account)
++	if errors.Is(err, ohosplatform.ErrSecretNotFound) {
++		return nil, ErrSecretNotFound
++	}
++	if err != nil {
++		return nil, fmt.Errorf("%w: %v", ErrSecretStoreUnavailable, err)
++	}
++	return data, nil
++}
++
++func nativeLoadSecretIfUnlocked(service, account string) ([]byte, error) {
++	return nativeLoadSecret(service, account)
++}
++
++func nativeDeleteSecret(service, account string) error {
++	if err := ohosplatform.DeleteSecret(service, account); err != nil {
++		return fmt.Errorf("%w: %v", ErrSecretStoreUnavailable, err)
++	}
++	return nil
++}
++
++func nativeEnableCrashDumps(string) (string, error) { return "", ErrUnsupported }
++
++func nativeShowFatalError(string, string) {}
++
++func nativeMonospaceFamilies() []string { return ohosplatform.MonospaceFamilies() }
++
++func nativeFontFamilies() []string { return ohosplatform.FontFamilies() }
++
++func nativeFontFamilyInfos() []FontFamilyInfo {
++	infos := ohosplatform.FontFamilyInfos()
++	out := make([]FontFamilyInfo, len(infos))
++	for i, info := range infos {
++		out[i] = FontFamilyInfo{
++			Name:        info.Name,
++			IsMonospace: info.Monospace,
++			IsSymbol:    info.Symbol,
++			SupportsCJK: info.CJK,
++		}
++	}
++	return out
++}
++
++func nativeFontWeights(family string) []int { return ohosplatform.FontWeights(family) }
++
++func nativeMonoFaceWeights(face gfx.MonoFace) []int {
++	return ohosplatform.MonoFaceWeights(face)
++}
++
++func nativeAppearance() Appearance {
++	switch ohosplatform.AppearanceValue() {
++	case 2:
++		return AppearanceDark
++	case 1:
++		return AppearanceLight
++	}
++	return AppearanceUnknown
++}
++
++func nativeWatchAppearance() { ohosplatform.WatchAppearance() }
++
++func nativeSetAppearance(Appearance) {}
++
++// nativeStartFileDrag / nativeStartFilePromiseDrag：还没有从窗口拖出文件的实现。
++func nativeStartFileDrag([]string, FileDragEffect) error {
++	return ErrUnsupported
++}
++func nativeStartFilePromiseDrag([]FilePromise) error {
++	return ErrUnsupported
++}
++
++// URL scheme 注册（scheme.go）：鸿蒙侧由应用清单里的 uris 声明，暂无运行时查询，
++// 先报不支持。driver* 系列由 driver_system.go（darwin/windows/linux 共用）提供。
++const capabilitySchemeSettings Capability = 0
++
++func nativeSchemeHandlerAvailable(scheme string) (bool, error) {
++	ok, err := ohosplatform.CanOpenLink(scheme)
++	if errors.Is(err, ohosplatform.ErrCanceled) {
++		return false, ErrUnsupported
++	}
++	if err != nil {
++		return false, ErrUnsupported
++	}
++	return ok, nil
++}
++
++func nativeSchemeRoute(scheme string) (SchemeRoute, error) {
++	info, err := ohosplatform.QuerySchemeRoute(scheme)
++	if err != nil {
++		return SchemeRoute{}, ErrUnsupported
++	}
++	return SchemeRoute{Handler: info.Handler, ThisApp: info.ThisApp}, nil
++}
++
++func nativeClaimScheme(scheme string) error {
++	if err := ohosplatform.ClaimScheme(scheme); err != nil {
++		return ErrUnsupported
++	}
++	return nil
++}
++
++func nativeReleaseScheme(scheme, _ string) error {
++	if err := ohosplatform.ReleaseScheme(scheme); err != nil {
++		return ErrUnsupported
++	}
++	return nil
++}
++
++func nativeOpenSchemeSettings(string) error { return ErrUnsupported }

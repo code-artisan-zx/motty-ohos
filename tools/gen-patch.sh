@@ -6,7 +6,7 @@
 #   1. sh tools/sync-upstream.sh v0.5.15          → work/ 已经是「上游 + 全部补丁」
 #   2. 在 work/ 里手工改
 #   3. sh tools/gen-patch.sh 0001-relay-ncp-entry \
-#        cmd/motty-relay/main.go cmd/motty-relay/ohos_ncp.go cmd/motty-relay/ohos_ncp_shim.c
+#        cmd/motty/launch.go
 #      → 用**指定路径**的 diff 覆盖 patches/0001-relay-ncp-entry.patch
 #   4. git -C work checkout -- . && sh tools/sync-upstream.sh v0.5.15   → 验证能干净重放
 #

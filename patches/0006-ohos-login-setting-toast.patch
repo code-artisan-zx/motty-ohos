@@ -1,0 +1,15 @@
+diff --git a/internal/workbench/launch.go b/internal/workbench/launch.go
+index c6bde05c..83d5ceb2 100644
+--- a/internal/workbench/launch.go
++++ b/internal/workbench/launch.go
+@@ -802,6 +802,10 @@ func (state *State) clickLaunchSettings(id gfx.ID) bool {
+ 		want := !state.loginOn
+ 		if err := state.options.StartAtLogin.Set(want); err != nil {
+ 			state.status = fmt.Sprintf(state.messages.Tools.LoginFailedFmt, err)
++			// OHOS-PATCH(0006): the settings page has no status footer, so a
++			// failed login-start change was silent. Show the same error as a
++			// toast (HarmonyOS can only direct the user to system settings).
++			state.showActionError(state.messages.Tools.GeneralLogin, state.status)
+ 		} else {
+ 			state.loginOn = want
+ 		}

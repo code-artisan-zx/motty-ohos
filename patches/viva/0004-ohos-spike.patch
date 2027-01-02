@@ -1,0 +1,416 @@
+diff --git a/cmd/viva-ohos-spike/main.go b/cmd/viva-ohos-spike/main.go
+new file mode 100644
+index 0000000..c08a750
+--- /dev/null
++++ b/cmd/viva-ohos-spike/main.go
+@@ -0,0 +1,310 @@
++// viva-ohos slice A1 · 用真正的 Viva 应用入口（app.RunApplication）在鸿蒙上跑一个页面
++//
++// 和 M1~M11 的差别：
++//   - 之前：cmd 里自己建 app.NewDriver + 自己的 Vulkan/光栅代码；
++//   - 现在：app.RunApplication → internal/platform/ohos（后端）→ app 的 painter 回调
++//     → 后端用 internal/raster + internal/softscene + native_drawing 文本 + Vulkan 呈现。
++//     即 Viva 应用与桌面版走同一条路（desktop.Configure + app.RunApplication）。
++//
++// 宿主（ArkTS NAPI 桥）的 C ABI 不变：
++//
++//	vivaohosStart(window, w, h) —— SetSurface 交给 ohos 后端，然后起 goroutine 跑应用
++//	vivaohosPointer(x, y, kind) —— ohos.Pointer（0=down 1=move 2=up）
++//	vivaohosStop()              —— ohos.Quit
++package main
++
++/*
++#include <stdint.h>
++#include <stdlib.h>
++
++void vivaLogInfo(const char *msg);
++void vivaLogError(const char *msg);
++void vivaSetLogSink(void *fn);
++*/
++import "C"
++
++import (
++	"errors"
++	"fmt"
++	"sync"
++	"time"
++	"unsafe"
++
++	"github.com/vivaui/viva/app"
++	ohosplatform "github.com/vivaui/viva/internal/platform/ohos"
++	"github.com/vivaui/viva/ui"
++	"github.com/vivaui/viva/ui/desktop"
++)
++
++var (
++	lastErrMu sync.Mutex
++	lastErr   string
++	started   bool
++	startMu   sync.Mutex
++)
++
++func init() {
++	ohosplatform.SetLogger(func(format string, args ...any) { logI(format, args...) })
++}
++
++func logI(format string, args ...any) {
++	s := fmt.Sprintf(format, args...)
++	cs := C.CString(s)
++	defer C.free(unsafe.Pointer(cs))
++	C.vivaLogInfo(cs)
++}
++
++func logE(format string, args ...any) {
++	s := fmt.Sprintf(format, args...)
++	lastErrMu.Lock()
++	lastErr = s
++	lastErrMu.Unlock()
++	cs := C.CString(s)
++	defer C.free(unsafe.Pointer(cs))
++	C.vivaLogError(cs)
++}
++
++//export vivaohosStart
++func vivaohosStart(window C.uintptr_t, width C.int32_t, height C.int32_t) C.int32_t {
++	logI("vivaohosStart(window=0x%x, %dx%d)", uint64(window), int32(width), int32(height))
++	if window == 0 {
++		logE("vivaohosStart: OHNativeWindow 为空")
++		return C.int32_t(-1)
++	}
++	startMu.Lock()
++	if started {
++		startMu.Unlock()
++		return 0
++	}
++	started = true
++	startMu.Unlock()
++
++	ohosplatform.SetSurface(uintptr(window), int(width), int(height))
++
++	go func() {
++		defer func() {
++			if r := recover(); r != nil {
++				logE("应用崩溃（panic）：%v", r)
++			}
++		}()
++		err := app.RunApplication(func(application *app.Application) error {
++			model := &spikeModel{level: ui.SliderState{Value: 35}}
++			page := ui.NewPage(ui.PageConfig{View: model.page})
++			cfg := desktop.Configure(page, app.Config{Width: int(width), Height: int(height)})
++			win, err := application.OpenWindow(cfg, nil)
++			if err != nil {
++				return err
++			}
++			// 每 500ms 让页面重画一次，刷新诊断行（指针计数等）。
++			go func() {
++				t := time.NewTicker(500 * time.Millisecond)
++				defer t.Stop()
++				for range t.C {
++					if win.Closed() {
++						return
++					}
++					if inv := page.GetInvalidator(); inv != nil {
++						inv.Invalidate()
++					}
++				}
++			}()
++			return nil
++		})
++		if err != nil && !errors.Is(err, ErrClosed) {
++			logE("app.RunApplication 结束：%v", err)
++		}
++	}()
++	return 0
++}
++
++// ErrClosed 占位：应用正常退出时 RunApplication 可能返回 nil 或关闭错误。
++var ErrClosed = errors.New("closed")
++
++//export vivaohosPointer
++func vivaohosPointer(x C.int32_t, y C.int32_t, kind C.int32_t) {
++	button := C.int32_t(1) // primary
++	if kind == 1 {
++		button = 0
++	}
++	vivaohosPointerEx(C.double(x), C.double(y), kind, button, 0, 0, 0, C.double(x), C.double(y), 0)
++}
++
++//export vivaohosPointerEx
++func vivaohosPointerEx(x C.double, y C.double, kind C.int32_t, button C.int32_t, device C.int32_t, mods C.int32_t, pointerID C.int32_t, screenX C.double, screenY C.double, windowID C.int32_t) {
++	ohosplatform.PointerEx(int(windowID), int(kind), int(button), int(device), float64(x), float64(y), float64(screenX), float64(screenY), uint8(mods), int32(pointerID))
++}
++
++//export vivaohosKey
++func vivaohosKey(pressed C.int32_t, keyCode C.int32_t, mods C.int32_t, unicode C.int32_t, capsLock C.int32_t, numLock C.int32_t, scrollLock C.int32_t, windowID C.int32_t) {
++	ohosplatform.Key(int(windowID), pressed != 0, int32(keyCode), uint8(mods), int32(unicode), capsLock != 0, numLock != 0, scrollLock != 0)
++}
++
++//export vivaohosScroll
++func vivaohosScroll(x C.double, y C.double, dx C.double, dy C.double, mods C.int32_t, precise C.int32_t, phase C.int32_t, windowID C.int32_t) {
++	ohosplatform.Scroll(int(windowID), float64(x), float64(y), float64(dx), float64(dy), uint8(mods), precise != 0, uint8(phase))
++}
++
++//export vivaohosResize
++func vivaohosResize(width C.int32_t, height C.int32_t, windowID C.int32_t) {
++	ohosplatform.Resize(int(windowID), int(width), int(height))
++}
++
++//export vivaohosWindowClosed
++func vivaohosWindowClosed(windowID C.int32_t) {
++	ohosplatform.WindowClosed(int(windowID))
++}
++
++//export vivaohosWindowSurface
++func vivaohosWindowSurface(windowID C.int32_t, window C.uintptr_t, width C.int32_t, height C.int32_t) {
++	ohosplatform.WindowSurface(int(windowID), uintptr(window), int(width), int(height))
++}
++
++//export vivaohosStop
++func vivaohosStop() C.int32_t {
++	logI("vivaohosStop")
++	ohosplatform.Quit()
++	return 0
++}
++
++//export vivaohosTextInputMeta
++func vivaohosTextInputMeta(windowID C.int32_t) *C.char {
++	return C.CString(ohosplatform.TextInputMeta(int(windowID)))
++}
++
++//export vivaohosTextInputValue
++func vivaohosTextInputValue(windowID C.int32_t) *C.char {
++	return C.CString(ohosplatform.TextInputValue(int(windowID)))
++}
++
++//export vivaohosTextInputEvent
++func vivaohosTextInputEvent(kind C.int32_t, value *C.char, selStart C.int32_t, selEnd C.int32_t, preview *C.char, previewOffset C.int32_t, windowID C.int32_t) {
++	val := ""
++	if value != nil {
++		val = C.GoString(value)
++	}
++	pv := ""
++	if preview != nil {
++		pv = C.GoString(preview)
++	}
++	ohosplatform.TextInputEvent(int(windowID), int(kind), val, int(selStart), int(selEnd), pv, int(previewOffset))
++}
++
++//export vivaohosSetWindowActionSink
++func vivaohosSetWindowActionSink(fn unsafe.Pointer) {
++	ohosplatform.SetWindowActionSink(fn)
++}
++
++//export vivaohosSetMaximized
++func vivaohosSetMaximized(maximized C.int32_t) {
++	ohosplatform.SetMaximized(maximized != 0)
++}
++
++//export vivaohosA11yCount
++func vivaohosA11yCount() C.int32_t { return C.int32_t(ohosplatform.A11yCount()) }
++
++//export vivaohosA11yID
++func vivaohosA11yID(index C.int32_t) C.uint64_t {
++	return C.uint64_t(ohosplatform.A11yID(int(index)))
++}
++
++//export vivaohosA11yRole
++func vivaohosA11yRole(index C.int32_t) C.int32_t {
++	return C.int32_t(ohosplatform.A11yRole(int(index)))
++}
++
++//export vivaohosA11yFlags
++func vivaohosA11yFlags(index C.int32_t) C.int32_t {
++	return C.int32_t(ohosplatform.A11yFlags(int(index)))
++}
++
++//export vivaohosA11yX
++func vivaohosA11yX(index C.int32_t) C.double { return C.double(ohosplatform.A11yX(int(index))) }
++
++//export vivaohosA11yY
++func vivaohosA11yY(index C.int32_t) C.double { return C.double(ohosplatform.A11yY(int(index))) }
++
++//export vivaohosA11yWidth
++func vivaohosA11yWidth(index C.int32_t) C.double {
++	return C.double(ohosplatform.A11yWidth(int(index)))
++}
++
++//export vivaohosA11yHeight
++func vivaohosA11yHeight(index C.int32_t) C.double {
++	return C.double(ohosplatform.A11yHeight(int(index)))
++}
++
++//export vivaohosA11yText
++func vivaohosA11yText(index C.int32_t, kind C.int32_t) *C.char {
++	return C.CString(ohosplatform.A11yText(int(index), int(kind)))
++}
++
++//export vivaohosA11yContainer
++func vivaohosA11yContainer(index C.int32_t) C.int32_t {
++	return C.int32_t(ohosplatform.A11yContainer(int(index)))
++}
++
++//export vivaohosA11yIndexOfID
++func vivaohosA11yIndexOfID(id C.uint64_t) C.int32_t {
++	return C.int32_t(ohosplatform.A11yIndexOfID(uint64(id)))
++}
++
++//export vivaohosA11yFindText
++func vivaohosA11yFindText(text *C.char, start C.int32_t) C.int32_t {
++	needle := ""
++	if text != nil {
++		needle = C.GoString(text)
++	}
++	return C.int32_t(ohosplatform.A11yFindText(needle, int(start)))
++}
++
++//export vivaohosA11yFocusedIndex
++func vivaohosA11yFocusedIndex() C.int32_t {
++	return C.int32_t(ohosplatform.A11yFocusedIndex())
++}
++
++//export vivaohosA11yNextFocus
++func vivaohosA11yNextFocus(index C.int32_t, forward C.int32_t) C.int32_t {
++	return C.int32_t(ohosplatform.A11yNextFocus(int(index), forward != 0))
++}
++
++//export vivaohosA11yAction
++func vivaohosA11yAction(nodeID C.uint64_t, action C.int32_t, number C.double, text *C.char, start C.int32_t, end C.int32_t) C.int32_t {
++	value := ""
++	if text != nil {
++		value = C.GoString(text)
++	}
++	if ohosplatform.A11yAction(uint64(nodeID), int(action), float64(number), value, int32(start), int32(end)) {
++		return 1
++	}
++	return 0
++}
++
++//export vivaohosSetHostCallSink
++func vivaohosSetHostCallSink(fn unsafe.Pointer) {
++	ohosplatform.SetHostCallSink(fn)
++}
++
++//export vivaohosSetAppearance
++func vivaohosSetAppearance(dark C.int32_t) {
++	ohosplatform.SetAppearance(dark != 0)
++}
++
++//export vivaohosSetLogSink
++func vivaohosSetLogSink(fn unsafe.Pointer) {
++	C.vivaSetLogSink(fn)
++}
++
++//export vivaohosStats
++func vivaohosStats() *C.char {
++	return C.CString(ohosplatform.DebugStats())
++}
++
++//export vivaohosLastError
++func vivaohosLastError() *C.char {
++	lastErrMu.Lock()
++	s := lastErr
++	lastErrMu.Unlock()
++	return C.CString(s)
++}
++
++func main() {}
+diff --git a/cmd/viva-ohos-spike/page.go b/cmd/viva-ohos-spike/page.go
+new file mode 100644
+index 0000000..0afa54d
+--- /dev/null
++++ b/cmd/viva-ohos-spike/page.go
+@@ -0,0 +1,48 @@
++// viva-ohos · 示例 Viva 页面（真实组件：开关 + 滑块 + 按钮 + 文字 + 诊断行）
++package main
++
++import (
++	"fmt"
++
++	ohosplatform "github.com/vivaui/viva/internal/platform/ohos"
++	"github.com/vivaui/viva/ui"
++)
++
++type spikeModel struct {
++	on    bool
++	level ui.SliderState
++	name  string
++	note  string
++}
++
++func (m *spikeModel) page() {
++	ui.Column().Fill().Pad(56).Gap(36).Children(func() {
++		ui.Switch(&m.on, "开关")
++		ui.Label(fmt.Sprintf("音量 %d", int(m.level.Value)))
++		ui.Slider(&m.level).Width(420).Range(0, 100).Step(1)
++		ui.TextField(&m.name, "输入框", "点这里输入（含中文 IME）").Width(420)
++		ui.Label("输入内容: " + m.name)
++		if ui.Button("切换").Clicked() {
++			m.on = !m.on
++		}
++		if ui.Button("复制测试").Clicked() {
++			if err := ohosplatform.SetNativeClipboardText("viva-clipboard-test"); err != nil {
++				m.note = "复制失败: " + err.Error()
++			} else {
++				m.note = "已复制 viva-clipboard-test"
++			}
++		}
++		if ui.Button("粘贴测试").Clicked() {
++			if text, err := ohosplatform.NativeClipboardText(); err != nil {
++				m.note = "粘贴失败: " + err.Error()
++			} else {
++				m.note = "剪贴板: " + text
++			}
++		}
++		if m.note != "" {
++			ui.Label(m.note)
++		}
++		// 诊断行：由 Viva 自己画（不依赖 ArkTS 浮层），main.go 每 500ms 刷新一次。
++		ui.Label(ohosplatform.DebugStats())
++	})
++}
+diff --git a/cmd/viva-ohos-spike/tls_shim.c b/cmd/viva-ohos-spike/tls_shim.c
+new file mode 100644
+index 0000000..198df7b
+--- /dev/null
++++ b/cmd/viva-ohos-spike/tls_shim.c
+@@ -0,0 +1,40 @@
++/* viva-ohos spike · Go 运行时在 musl 上的垫片 + 可插拔日志桥
++ *
++ * 1) vivaLoadG / vivaSaveG
++ *    tools/go_ohos_overlay.py 把 Go 运行时的 runtime/tls_arm64.s（load_g/save_g）
++ *    改成了调用这两个函数：musl 不会给 dlopen 进来的模块分配静态 TLS，
++ *    Go 原本的 initial-exec TLS 会让 dlopen 直接失败：
++ *      Error relocating libX.so: initial-exec TLS resolves to dynamic definition
++ *    这里用 C 的 __thread 走动态 TLS。
++ *
++ * 2) 日志桥
++ *    Go 侧不直接依赖 hilog——这样同一个 .so 在主机探针（没有 libhilog_ndk.z.so）
++ *    里也能 dlopen。默认写 stderr；宿主（NAPI 桥）启动前用 vivaSetLogSink()
++ *    把 sink 换成 hilog，于是应用进程里的日志能在 hdc hilog 里看到。
++ */
++#include <stdio.h>
++
++static __thread void *viva_go_g;
++
++void *vivaLoadG(void) { return viva_go_g; }
++void vivaSaveG(void *g) { viva_go_g = g; }
++
++/* level: 4 = info, 6 = error（对齐 hilog 的 LogLevel 值域，仅作约定） */
++typedef void (*viva_log_sink_t)(int level, const char *msg);
++
++static viva_log_sink_t viva_sink;
++
++void vivaSetLogSink(void *fn) { viva_sink = (viva_log_sink_t)fn; }
++
++static void viva_emit(int level, const char *msg)
++{
++    if (viva_sink != NULL) {
++        viva_sink(level, msg);
++        return;
++    }
++    fprintf(stderr, "[viva-ohos] %s\n", msg);
++    fflush(stderr);
++}
++
++void vivaLogInfo(const char *msg) { viva_emit(4, msg); }
++void vivaLogError(const char *msg) { viva_emit(6, msg); }

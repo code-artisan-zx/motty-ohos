@@ -1,6 +1,0 @@
-{
-  "name": "libmottyshell.so",
-  "types": "./index.d.ts",
-  "version": "1.0.0",
-  "description": "motty-ohos NAPI bridge to the Go relay native child process"
-}

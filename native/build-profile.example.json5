@@ -1,0 +1,57 @@
+{
+  // 复制为 build-profile.json5 后使用（真实文件已被 .gitignore 忽略）。
+  // 默认**不配签名**：`assembleHap` 会产出 entry-default-unsigned.hap
+  // （需签名时按下方 signingConfigs 示例补上，并用 devecocli signature generate 或 DevEco Studio 签）。
+  "app": {
+    "products": [
+      {
+        "name": "default",
+        "targetSdkVersion": "26.0.0",
+        "compatibleSdkVersion": "26.0.0",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+        // 需要签名时取消注释：
+        // "signingConfig": "default"
+      }
+    ],
+    "buildModeSet": [
+      { "name": "debug" },
+      { "name": "release" }
+    ]
+    // 需要签名时，把下方 signingConfigs 的路径/密码换成你的材料：
+    // "signingConfigs": [
+    //   {
+    //     "name": "default",
+    //     "type": "HarmonyOS",
+    //     "material": {
+    //       "certpath": "/path/to/your/debug.cer",
+    //       "keyAlias": "debugKey",
+    //       "keyPassword": "REPLACE_WITH_ENCRYPTED_PASSWORD",
+    //       "profile": "/path/to/your/debug.p7b",
+    //       "signAlg": "SHA256withECDSA",
+    //       "storeFile": "/path/to/your/debug.p12",
+    //       "storePassword": "REPLACE_WITH_ENCRYPTED_PASSWORD"
+    //     }
+    //   }
+    // ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}

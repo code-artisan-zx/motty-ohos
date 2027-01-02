@@ -1,114 +1,67 @@
-# motty-ohos 工程维护手册
+# motty-ohos 维护手册（原生 Viva 版）
 
-一句话：**上游只有一个干净镜像，我们的全部鸿蒙适配都在 `patches/` 的补丁、`hap/` 壳和 `tools/` 构建链里。**
-升级 = 换锚点 + 重放补丁 + 核查接缝/锚点 + 重编构建，不靠回忆。
+本仓库只发布**原生 Viva 路线**：`native/`（鸿蒙宿主）+ `patches/`（motty 上游补丁）+ `patches/viva/`（viva 鸿蒙适配补丁）+ `tools/`。
+`mirror/`、`work/`、`viva/` 均被 `.gitignore` 忽略，由脚本按锚点重建。
 
----
+## 目录职责
 
-## 一、目录职责
+| 路径 | 说明 |
+|---|---|
+| `mirror/` | motty 上游裸镜像（gitcode `https://gitcode.com/t8y2/motty.git`）；仅 `sync-upstream.sh` 使用 |
+| `work/` | motty 源码工作树（上游锚点 + `patches/` 补丁栈），不入库 |
+| `viva/` | viva 源码工作树（viva 锚点 + `patches/viva/` 补丁栈），不入库 |
+| `patches/` | motty 上游补丁栈：`REGISTRY.md`、`series`、`0005-ohos-single-instance-path.patch` |
+| `patches/viva/` | viva 鸿蒙适配补丁栈：`REGISTRY.md`、`series`、`0001~0004*.patch` |
+| `tools/` | `sync-upstream.sh`、`sync-viva.sh`、`go_ohos_overlay.py`、`ohos_native/`、`build-motty-native.sh`、`gen-patch.sh`、`check-seams.sh` |
+| `native/` | 鸿蒙 HAP 宿主工程（ArkTS + NAPI C++）；`build-profile.json5` 本地签名配置不入库 |
+| `env-ohos.sh` | OHOS NDK/SDK/hvigor 环境变量（可选） |
 
-| 路径 | 是什么 | 谁可以动 |
-|---|---|---|
-| `mirror/` | 上游 `t8y2/motty` 的裸镜像（origin=`https://gitcode.com/t8y2/motty.git`，全历史，支撑 `work/` 的 worktree） | 仅 `tools/sync-upstream.sh` fetch；**禁止手动删除** |
-| `work/` | 唯一源码工作树（`mirror/` 的 worktree：上游锚点 + 补丁栈） | 改 Go 源码都在这里 |
-| `patches/` | 补丁栈（`REGISTRY.md` + `series` + `000x-*.patch`） | **唯一真源**；改动 `work/` 后必须用 `gen-patch.sh` 回写 |
-| `hap/` | 鸿蒙壳工程（ArkTS + NAPI C++ + 图标与 `rawfile/webui.zip`） | 正常开发与直接提交 |
-| `tools/` | 上游同步 / 补丁 / 审计 / Go-ohos 构建 / 打包 / 签名 | 正常开发与直接提交 |
-| `docs/` | 平台坑与决策记录（`PORTING-NOTES.md`） | 随进展更新 |
-
-> `mirror/` 与 `work/` 都被 `.gitignore` 忽略；它们可随时从上游重建，不入库。
-
----
-
-## 二、补丁栈工作流
-
-### 1. 上游同步与补丁栈
-
-`mirror/` 的 origin 指向 **gitcode 镜像**：`https://gitcode.com/t8y2/motty.git`。
-同步不再依赖本机 `motty` clone，也不走 GitHub（本机访问 GitHub 会 TLS 超时；gitcode 稳定）。
+## 日常构建
 
 ```sh
-# 换锚点：先 dry-run 试算，再正式切换（自动从 gitcode fetch tag + 重放补丁）
-sh tools/sync-upstream.sh v0.5.20 --dry-run
-sh tools/sync-upstream.sh v0.5.20
-
-# 若自动 fetch 偶发失败，定向拉单个 tag 兜底：
-git -C mirror fetch --depth=1 https://gitcode.com/t8y2/motty.git \
-    refs/tags/<tag>:refs/tags/<tag>
-
-# 接缝审计（删改上游既有行 ≤ 6）/ 契约锚点（补丁依赖的上游符号还在不在）
-sh tools/check-seams.sh
-sh tools/check-anchors.sh
-
-# 回写补丁（改动 work/ 后必须做；多条补丁共享文件时用 --hunks 按 OHOS-PATCH(<id>) 切分）
-sh tools/gen-patch.sh 0001-relay-ncp-entry cmd/motty-relay/main.go
-sh tools/gen-patch.sh 0003-web-host-shim \
-    internal/workbench/paint.go internal/workbench/workbench.go \
-    internal/workbench/toolbar_settings.go internal/workbench/agent_import.go \
-    internal/workbench/host_chrome_js.go internal/workbench/host_chrome_other.go
+sh tools/build-motty-native.sh go     # libvivaohos.so
+sh tools/build-motty-native.sh hap    # HAP
+sh tools/build-motty-native.sh all
 ```
 
-### 2. 构建链路（后端 / 前端 / 宿主 HAP）
+- 原生入口 `tools/ohos_native/ohos_entry.go` 与 `tls_shim.c` 由 `go_ohos_overlay.py --inject-native` 以 overlay 虚拟注入 `work/cmd/motty`，不写进上游源码树。
+- `native/build-profile.json5` 含本地签名信息，已被忽略；首次需从 `native/build-profile.example.json5` 复制或重新生成签名。
 
-```sh
-. ./env-ohos.sh                     # 提供 OHOS clang / hvigor / Go 环境
+## 升级 motty 上游锚点
 
-# ① Go 中继 → OHOS c-shared .so（NCP 子进程）
-#    需能取 Go 模块：GOPROXY=https://goproxy.cn,direct；模块已缓存时可用 GOPROXY=off
-sh build.sh relay                   # → hap/entry/libs/arm64-v8a/libmotty_relay.so
-
-# ② WASM 工作台 → 打包 rawfile/webui.zip
-sh build.sh web
-#   ‼ 换了 WASM 必须 bump hap/entry/src/main/ets/common/backend.ets 的 WEB_VERSION
-
-# ③ HAP（含 NAPI 桥 cmake）+ 签名 + 安装
-sh build.sh hap
-sh build.sh sign
-sh build.sh install
-```
-
-> 工具来源：`go`/`node` 来自 harmonybrew，`hvigor`/SDK 来自 Command Line Tools。
-> `viva` 是 `work/go.mod` 里 `replace github.com/vivaui/viva => ../viva` 的**本地 clone**，必须与上游 tag 配套（见第三节）。
-
----
-
-## 三、升级上游锚点标准流程
-
-1. 看 `patches/REGISTRY.md` 的「失效条件」列，判断新版本能否净减负或带来关键修复。
-2. 跑 `sh tools/sync-upstream.sh <tag> --dry-run` 看补丁 apply 情况：
-   - 仅行号漂移 → 在 `work/` 手工对齐后 `gen-patch.sh` 回写；
-   - 上游已原生实现 → 删掉对应补丁、从 `patches/series` 移除并在 `REGISTRY.md` 标明取代版本。
-3. **同步 `viva` 到与上游配套的提交**（否则缺新 API 会编译失败）。做法：取上游 tag 提交时间，在 viva 选该时间点之前的提交：
+1. 看 `patches/REGISTRY.md` 的「失效条件」，判断新版本对补丁的影响。
+2. 先试算再切换：
    ```sh
-   D=$(git -C mirror show -s --format=%cI '<tag>^{}')
-   git -C viva fetch origin
-   git -C viva checkout "$(git -C viva rev-list -1 --before="$D" origin/main)"
+   sh tools/sync-upstream.sh v0.5.XX --dry-run
+   sh tools/sync-upstream.sh v0.5.25
    ```
-   （例：v0.5.22 ↔ viva `b9897f5`。缺它会报 `ui.EditorMenu` / `ScrollState.DragContent` / `PageConfig.OnClipboardError` 等未定义。）
-4. 跑 `sh tools/check-seams.sh`（接缝数未超阈值）与 `sh tools/check-anchors.sh`（上游契约未变）。
-5. 依次重编 Go 中继（`sh build.sh relay`）、WASM 工作台（`sh build.sh web` + bump `WEB_VERSION`）、HAP，并真机验证。
+   - 冲突时在 `work/` 手工对齐后 `sh tools/gen-patch.sh <name> <paths...>` 回写补丁；
+   - 上游已原生实现则删补丁并在 `REGISTRY.md` 标注取代版本。
+3. 更新 viva 锚点（见下节），再跑 `sh tools/check-seams.sh`（L3 阈值 ≤6）。
+4. 同步修改版本号（`native/AppScope/app.json5`、README/MAINTENANCE 基线）。
+5. 重新构建 `go` + `hap` 并真机验证（PC/2in1 与平板）。
 
----
+## 升级 viva 锚点
 
-## 四、硬规则
+1. 取上游 tag 时间点前最近的 viva 提交（当前 v0.5.25 ↔ `7b79a3e`）。
+2. 更新 `tools/sync-viva.sh` 的 `VIVA_ANCHOR`，运行 `sh tools/sync-viva.sh`。
+3. 冲突时在 `viva/` 手工解决，再用 `git -C viva diff <paths>` 回写 `patches/viva/<name>.patch`。
 
-1. **只钉接缝，不搬逻辑**：对上游既有文件的改动尽量 ≤3 行，新增逻辑一律外挂到新文件/新包。
-2. **所有上游改动点必须带 `// OHOS-PATCH(<id>)`**（C 用 `//`、shell/json 用 `#`），供 `check-seams.sh` 对账与 `gen-patch.sh --hunks` 切分。
-3. **补丁数只减不增**：新增一条必须在 `REGISTRY.md` 说明为什么不能外挂。当前删改既有行预算 **≤ 6**。
-4. **不用 `git rebase` / `git subtree`**：上游高频迭代，补丁栈可精确定位每条失效原因。
-5. **`go.sum` 不进补丁**；签名材料、真实 `hap/build-profile.json5` **绝不进入公开仓库**。
+## 补丁规则
 
----
+1. 只钉接缝，不搬逻辑；新增逻辑放 `native/`、`tools/ohos_native/` 或 viva 补丁栈。
+2. 对 motty 上游的改动点加 `// OHOS-PATCH(<id>)`，供 `tools/check-seams.sh` 对账。
+3. 补丁数只减不增；新增需在对应 `REGISTRY.md` 说明不能外挂的原因。
+4. `go.mod`/`go.sum`、签名材料、`native/build-profile.json5`、构建产物不入库。
 
-## 五、当前基线
+## 当前基线
 
 | 项 | 值 |
 |---|---|
 | 应用显示名 / 包名 | **Motty** / `com.motty.ohos` |
-| 上游锚点 | `t8y2/motty` **v0.5.22**（gitcode 镜像 `https://gitcode.com/t8y2/motty.git`） |
-| 依赖 viva | `vivaui/viva` **b9897f5**（与 v0.5.22 同期） |
-| 后端形态 | Go `cmd/motty-relay` → `libmotty_relay.so`（NCP 原生子进程） |
-| 前端形态 | `GOOS=js GOARCH=wasm` 工作台（`motty-full.wasm` + `full.html`） |
-| `WEB_VERSION` | **v11**（`hap/entry/src/main/ets/common/backend.ets`） |
-| 应用版本 | **0.5.22 / versionCode 522**（HAP 版本号与上游保持一致，只移植不加功能） |
-| 状态 | 可构建、已真机验证；沉浸式三键、启动转圈、本地终端（粘贴/授权目录）、Agent 复制提示词等已迭代 |
+| motty 上游锚点 | `t8y2/motty` **v0.5.25** |
+| viva 上游锚点 | `vivaui/viva` **7b79a3e** |
+| 应用版本 | **0.5.25 / versionCode 525** |
+| 构建产物 | `native/entry/libs/arm64-v8a/libvivaohos.so`、`native/entry/build/.../*.hap` |
+| 支持设备 | HarmonyOS PC（2in1）、平板（tablet）；**手机未适配** |
+| 状态栏托盘 | 仅 PC/2in1（`statusBarManager`）；平板无此入口 |

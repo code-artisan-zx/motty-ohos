@@ -1,0 +1,6 @@
+{
+  "name": "libvivashell.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "viva-ohos spike NAPI bridge: XComponent surface -> OHNativeWindow -> Go c-shared (Vulkan)"
+}

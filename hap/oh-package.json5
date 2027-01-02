@@ -1,6 +1,0 @@
-{
-  "modelVersion": "7.26.8",
-  "description": "motty-ohos：把 Motty（github.com/t8y2/motty）的浏览器工作台形态搬到鸿蒙，后端 Go 中继以 NCP 原生子进程运行",
-  "dependencies": {},
-  "devDependencies": {}
-}

@@ -1,0 +1,36 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Motty on HarmonyOS（原生 Viva）"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Motty SSH 客户端"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Motty"
+    },
+    {
+      "name": "pasteboard_reason",
+      "value": "粘贴终端与输入框中的剪贴板内容"
+    },
+    {
+      "name": "documents_reason",
+      "value": "用于本地终端读写“文档”目录"
+    },
+    {
+      "name": "download_reason",
+      "value": "用于本地终端读写“下载”目录"
+    },
+    {
+      "name": "file_access_reason",
+      "value": "用于记住你授权给本地终端的文件夹，重启后仍可访问该目录"
+    },
+    {
+      "name": "internet_reason",
+      "value": "用于备份恢复、系统更新等联网功能"
+    }
+  ]
+}

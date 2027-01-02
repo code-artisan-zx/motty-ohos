@@ -1,0 +1,7 @@
+entry/build/
+entry/.cxx/
+.hvigor/
+oh_modules/
+entry/oh_modules/
+build-profile.json5
+entry/libs/

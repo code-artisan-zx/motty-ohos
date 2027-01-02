@@ -1,0 +1,184 @@
+diff --git a/app/backend_linux.go b/app/backend_linux.go
+index 35f7587..36e0d2a 100644
+--- a/app/backend_linux.go
++++ b/app/backend_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android && !vivagtk
++//go:build linux && !android && !vivagtk && !ohos
+ 
+ package app
+ 
+diff --git a/app/capability_clipboard_sensitive_linux.go b/app/capability_clipboard_sensitive_linux.go
+index 37e72b2..63e9613 100644
+--- a/app/capability_clipboard_sensitive_linux.go
++++ b/app/capability_clipboard_sensitive_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/clipboard_html_linux.go b/app/clipboard_html_linux.go
+index 58e14b7..18d6d7e 100644
+--- a/app/clipboard_html_linux.go
++++ b/app/clipboard_html_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/clipboard_sensitive_linux.go b/app/clipboard_sensitive_linux.go
+index 723abe4..d6480e1 100644
+--- a/app/clipboard_sensitive_linux.go
++++ b/app/clipboard_sensitive_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/desktop_linux.go b/app/desktop_linux.go
+index d77f6eb..5158106 100644
+--- a/app/desktop_linux.go
++++ b/app/desktop_linux.go
+@@ -1,4 +1,4 @@
+-//go:build !android
++//go:build !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/global_shortcut_linux.go b/app/global_shortcut_linux.go
+index c201830..917863f 100644
+--- a/app/global_shortcut_linux.go
++++ b/app/global_shortcut_linux.go
+@@ -1,4 +1,4 @@
+-//go:build !android
++//go:build !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/keepawake_linux.go b/app/keepawake_linux.go
+index cb17853..bcea20d 100644
+--- a/app/keepawake_linux.go
++++ b/app/keepawake_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/launch.go b/app/launch.go
+index da698ea..9313720 100644
+--- a/app/launch.go
++++ b/app/launch.go
+@@ -29,7 +29,13 @@ type Autostart struct {
+ func SetAutostart(entry Autostart, enabled bool) error {
+ 	executable, err := os.Executable()
+ 	if err != nil {
+-		return err
++		// OHOS-PATCH: on HarmonyOS the host sandbox may not expose
++		// /proc/self/exe; the ohos autostart implementation is read-only and
++		// ignores the executable path, so let it return its guidance error.
++		if os.Getenv("VIVA_OHOS_RUNTIME") == "" {
++			return err
++		}
++		executable = "motty"
+ 	}
+ 	return autostart.Set(autostart.Entry{ID: entry.ID, Name: entry.Name, Executable: executable, Args: entry.Args}, enabled)
+ }
+diff --git a/app/lock_keys_linux.go b/app/lock_keys_linux.go
+index 52bc629..0616982 100644
+--- a/app/lock_keys_linux.go
++++ b/app/lock_keys_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/platform.go b/app/platform.go
+index 8109103..e190266 100644
+--- a/app/platform.go
++++ b/app/platform.go
+@@ -9,6 +9,7 @@ const (
+ 	PlatformWindows
+ 	PlatformLinux
+ 	PlatformWeb
++	PlatformHarmonyOS
+ )
+ 
+ func (platform Platform) String() string {
+@@ -19,6 +20,8 @@ func (platform Platform) String() string {
+ 		return "windows"
+ 	case PlatformLinux:
+ 		return "linux"
++	case PlatformHarmonyOS:
++		return "harmonyos"
+ 	case PlatformWeb:
+ 		return "web"
+ 	default:
+diff --git a/app/platform_linux.go b/app/platform_linux.go
+index bb0705b..685aaee 100644
+--- a/app/platform_linux.go
++++ b/app/platform_linux.go
+@@ -1,3 +1,5 @@
++//go:build !ohos
++
+ package app
+ 
+ func currentPlatform() Platform { return PlatformLinux }
+diff --git a/app/primary_selection_linux.go b/app/primary_selection_linux.go
+index aeb59b0..9b7ead2 100644
+--- a/app/primary_selection_linux.go
++++ b/app/primary_selection_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/scheme_linux.go b/app/scheme_linux.go
+index ba1cb66..8687791 100644
+--- a/app/scheme_linux.go
++++ b/app/scheme_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !ohos
+ 
+ package app
+ 
+diff --git a/app/system_linux.go b/app/system_linux.go
+index 30df300..6be8564 100644
+--- a/app/system_linux.go
++++ b/app/system_linux.go
+@@ -1,4 +1,4 @@
+-//go:build linux && !android
++//go:build linux && !android && !ohos
+ 
+ package app
+ 
+diff --git a/internal/autostart/files.go b/internal/autostart/files.go
+index c0e8d0b..897d7a5 100644
+--- a/internal/autostart/files.go
++++ b/internal/autostart/files.go
+@@ -1,4 +1,4 @@
+-//go:build (darwin || linux) && !ios && !android
++//go:build (darwin || linux) && !ios && !android && !ohos
+ 
+ package autostart
+ 
+diff --git a/internal/instance/claim_unix.go b/internal/instance/claim_unix.go
+index 6104110..e8f277c 100644
+--- a/internal/instance/claim_unix.go
++++ b/internal/instance/claim_unix.go
+@@ -40,6 +40,9 @@ func claimAddress(id string) (string, error) {
+ // environment, both copies would bind a socket and both would believe they are
+ // the one running copy, writing the same saved data from two processes.
+ func defaultClaimDirectory() (string, error) {
++	if dir := os.Getenv("VIVA_OHOS_RUNTIME"); dir != "" {
++		return filepath.Join(dir, "viva"), nil
++	}
+ 	if runtime.GOOS == "linux" {
+ 		// The session runtime directory, derived from the user rather than read
+ 		// from XDG_RUNTIME_DIR, so a launch without the variable agrees with the

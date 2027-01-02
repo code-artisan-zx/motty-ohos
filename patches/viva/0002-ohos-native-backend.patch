@@ -1,0 +1,5057 @@
+diff --git a/internal/autostart/ohos.go b/internal/autostart/ohos.go
+new file mode 100644
+index 0000000..da498fe
+--- /dev/null
++++ b/internal/autostart/ohos.go
+@@ -0,0 +1,25 @@
++//go:build linux && ohos
++
++package autostart
++
++import (
++	"errors"
++
++	ohosplatform "github.com/vivaui/viva/internal/platform/ohos"
++)
++
++// HarmonyOS lets only the user (or enterprise MDM) enable auto-start in system
++// settings; a third-party application cannot turn it on or off itself. It can
++// only query whether it is currently enabled.
++var errOHOSReadOnly = errors.New("HarmonyOS 不支持应用内修改开机自启，请在系统设置中开启")
++
++func enable(Entry) error  { return errOHOSReadOnly }
++func disable(string) error { return errOHOSReadOnly }
++
++func enabled(string) (bool, error) {
++	status, fields, err := ohosplatform.CallHost("autoStartupStatus")
++	if err != nil || status != 0 || len(fields) == 0 {
++		return false, nil
++	}
++	return fields[0] == "1", nil
++}
+diff --git a/internal/platform/ohos/a11y.go b/internal/platform/ohos/a11y.go
+new file mode 100644
+index 0000000..16957b2
+--- /dev/null
++++ b/internal/platform/ohos/a11y.go
+@@ -0,0 +1,280 @@
++package ohos
++
++import (
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/vivaui/viva/gfx"
++	"github.com/vivaui/viva/internal/platform"
++)
++
++// Accessibility nodes exposed to ArkUI's native accessibility provider.
++// The provider callbacks run on ArkUI's thread and read an immutable snapshot
++// published on the application event loop.
++
++const (
++	A11yFlagFocused    = 1 << 0
++	A11yFlagDisabled   = 1 << 1
++	A11yFlagChecked    = 1 << 2
++	A11yFlagSelected   = 1 << 3
++	A11yFlagFocusable  = 1 << 4
++	A11yFlagSecure     = 1 << 5
++	A11yFlagMultiline  = 1 << 6
++	A11yFlagReadOnly   = 1 << 7
++	A11yFlagExpandable = 1 << 8
++	A11yFlagExpanded   = 1 << 9
++	A11yFlagClickable  = 1 << 10
++	A11yFlagEditable   = 1 << 11
++)
++
++var (
++	a11yMu       sync.Mutex
++	a11yNodes    []platform.AccessibilityNode
++	a11yWindow   *window
++	a11yRevision uint64
++)
++
++func (w *window) setAccessibility(nodes []platform.AccessibilityNode) {
++	copied := append([]platform.AccessibilityNode(nil), nodes...)
++	a11yMu.Lock()
++	a11yNodes = copied
++	a11yWindow = w
++	a11yRevision++
++	a11yMu.Unlock()
++}
++
++func a11ySnapshot() ([]platform.AccessibilityNode, *window) {
++	a11yMu.Lock()
++	nodes := a11yNodes
++	w := a11yWindow
++	a11yMu.Unlock()
++	return nodes, w
++}
++
++// A11yCount returns the number of accessibility nodes in the current tree.
++func A11yCount() int {
++	nodes, _ := a11ySnapshot()
++	return len(nodes)
++}
++
++func a11yNodeAt(index int) (platform.AccessibilityNode, bool) {
++	nodes, _ := a11ySnapshot()
++	if index < 0 || index >= len(nodes) {
++		return platform.AccessibilityNode{}, false
++	}
++	return nodes[index], true
++}
++
++// A11yID returns the Viva node ID (0 when out of range).
++func A11yID(index int) uint64 {
++	n, ok := a11yNodeAt(index)
++	if !ok {
++		return 0
++	}
++	return n.ID.Bits()
++}
++
++// A11yRole returns the platform role byte.
++func A11yRole(index int) int {
++	n, ok := a11yNodeAt(index)
++	if !ok {
++		return 0
++	}
++	return int(n.Role)
++}
++
++// A11yFlags packs the node's boolean state into the flag bits above.
++func A11yFlags(index int) int {
++	n, ok := a11yNodeAt(index)
++	if !ok {
++		return 0
++	}
++	flags := 0
++	if n.Focused {
++		flags |= A11yFlagFocused
++	}
++	if n.Disabled {
++		flags |= A11yFlagDisabled
++	}
++	if n.Checked || n.Mixed {
++		flags |= A11yFlagChecked
++	}
++	if n.Selected {
++		flags |= A11yFlagSelected
++	}
++	if n.Focusable {
++		flags |= A11yFlagFocusable
++	}
++	if n.Secure {
++		flags |= A11yFlagSecure
++	}
++	if n.Multiline {
++		flags |= A11yFlagMultiline
++	}
++	if n.ReadOnly {
++		flags |= A11yFlagReadOnly
++	}
++	if n.Expandable {
++		flags |= A11yFlagExpandable
++	}
++	if n.Expanded {
++		flags |= A11yFlagExpanded
++	}
++	patterns := n.Patterns()
++	if patterns.Has(platform.PatternInvoke) || patterns.Has(platform.PatternToggle) ||
++		patterns.Has(platform.PatternSelectionItem) || patterns.Has(platform.PatternExpandCollapse) {
++		flags |= A11yFlagClickable
++	}
++	if patterns.Has(platform.PatternValue) && !n.ReadOnly {
++		flags |= A11yFlagEditable
++	}
++	return flags
++}
++
++func A11yX(index int) float64 {
++	n, ok := a11yNodeAt(index)
++	if !ok {
++		return 0
++	}
++	return float64(n.X) * float64(displayScale())
++}
++func A11yY(index int) float64 {
++	n, ok := a11yNodeAt(index)
++	if !ok {
++		return 0
++	}
++	return float64(n.Y) * float64(displayScale())
++}
++func A11yWidth(index int) float64 {
++	n, ok := a11yNodeAt(index)
++	if !ok {
++		return 0
++	}
++	return float64(n.Width) * float64(displayScale())
++}
++func A11yHeight(index int) float64 {
++	n, ok := a11yNodeAt(index)
++	if !ok {
++		return 0
++	}
++	return float64(n.Height) * float64(displayScale())
++}
++
++// A11yText returns label/value/hint/description by kind (0..3).
++func A11yText(index, kind int) string {
++	n, ok := a11yNodeAt(index)
++	if !ok {
++		return ""
++	}
++	switch kind {
++	case 0:
++		return n.Label
++	case 1:
++		return n.Value
++	case 2:
++		return n.Hint
++	default:
++		return n.Description
++	}
++}
++
++// A11yContainer returns the container's index, or -1 for a top-level node.
++func A11yContainer(index int) int {
++	nodes, _ := a11ySnapshot()
++	return platform.AccessibilityContainer(nodes, index)
++}
++
++// A11yIndexOfID finds the index of the node with the given Viva ID, or -1.
++func A11yIndexOfID(id uint64) int {
++	nodes, _ := a11ySnapshot()
++	for i := range nodes {
++		if nodes[i].ID.Bits() == id {
++			return i
++		}
++	}
++	return -1
++}
++
++// A11yFindText finds the next node after start whose text contains needle.
++func A11yFindText(needle string, start int) int {
++	if needle == "" {
++		return -1
++	}
++	nodes, _ := a11ySnapshot()
++	if start < -1 {
++		start = -1
++	}
++	for i := start + 1; i < len(nodes); i++ {
++		n := nodes[i]
++		if strings.Contains(n.Label, needle) || strings.Contains(n.Value, needle) ||
++			strings.Contains(n.Hint, needle) || strings.Contains(n.Description, needle) {
++			return i
++		}
++	}
++	return -1
++}
++
++// A11yFocusedIndex returns the focused node index, or -1.
++func A11yFocusedIndex() int {
++	nodes, _ := a11ySnapshot()
++	for i := range nodes {
++		if nodes[i].Focused {
++			return i
++		}
++	}
++	return -1
++}
++
++// A11yNextFocus finds the next focusable node after index in the given direction.
++func A11yNextFocus(index int, forward bool) int {
++	nodes, _ := a11ySnapshot()
++	count := len(nodes)
++	if count == 0 {
++		return -1
++	}
++	step := 1
++	if !forward {
++		step = -1
++	}
++	cur := index
++	for i := 0; i < count; i++ {
++		cur = (cur + step + count) % count
++		n := nodes[cur]
++		if n.Focusable && !n.Disabled {
++			return cur
++		}
++	}
++	return -1
++}
++
++// A11yAction dispatches an accessibility action to the application and waits
++// for the resulting frames to be presented.
++func A11yAction(nodeID uint64, action int, number float64, text string, start, end int32) bool {
++	_, w := a11ySnapshot()
++	if w == nil || w.cfg.OnAccessibility == nil {
++		return false
++	}
++	req := platform.AccessibilityRequest{
++		Node:   gfx.IDFromBits(nodeID),
++		Action: platform.AccessibilityAction(action),
++		Number: number,
++		Text:   text,
++		Start:  start,
++		End:    end,
++	}
++	done := make(chan bool, 1)
++	w.app.post(func() {
++		ok, err := w.cfg.OnAccessibility(req, func(frame platform.Frame) error {
++			w.showFrame(frame)
++			return nil
++		})
++		done <- ok && err == nil
++	})
++	select {
++	case ok := <-done:
++		return ok
++	case <-time.After(5 * time.Second):
++		return false
++	}
++}
+diff --git a/internal/platform/ohos/appearance.go b/internal/platform/ohos/appearance.go
+new file mode 100644
+index 0000000..88a3a10
+--- /dev/null
++++ b/internal/platform/ohos/appearance.go
+@@ -0,0 +1,40 @@
++package ohos
++
++import (
++	"sync/atomic"
++
++	"github.com/vivaui/viva/internal/platform"
++)
++
++// appearanceState is 0 unknown, 1 light, 2 dark.
++var appearanceState atomic.Int32
++
++var watchAppearance atomic.Bool
++
++// SetAppearance is called by the host with the system's current color mode.
++func SetAppearance(dark bool) {
++	next := int32(1)
++	if dark {
++		next = 2
++	}
++	if appearanceState.Swap(next) == next {
++		return
++	}
++	if !watchAppearance.Load() {
++		return
++	}
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app != nil {
++		app.post(func() { platform.NotifyAppearanceChanged() })
++		return
++	}
++	platform.NotifyAppearanceChanged()
++}
++
++// AppearanceValue returns 0 unknown, 1 light, 2 dark.
++func AppearanceValue() int { return int(appearanceState.Load()) }
++
++// WatchAppearance asks the backend to notify appearance changes.
++func WatchAppearance() { watchAppearance.Store(true) }
+diff --git a/internal/platform/ohos/clipboard.go b/internal/platform/ohos/clipboard.go
+new file mode 100644
+index 0000000..6861f6a
+--- /dev/null
++++ b/internal/platform/ohos/clipboard.go
+@@ -0,0 +1,147 @@
++package ohos
++
++/*
++#cgo LDFLAGS: -lpasteboard -ludmf
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <database/pasteboard/oh_pasteboard.h>
++#include <database/udmf/udmf.h>
++#include <database/udmf/uds.h>
++
++// viva_clipboard_get_text reads the plain-text contents of the system
++// pasteboard. It returns a malloc'd NUL-terminated string (empty when the
++// pasteboard holds no plain text) and writes the status into *err. Caller
++// frees the returned pointer.
++static char *viva_clipboard_get_text(int *err) {
++    if (err != NULL) {
++        *err = 0;
++    }
++    OH_Pasteboard *pb = OH_Pasteboard_Create();
++    if (pb == NULL) {
++        if (err != NULL) {
++            *err = -1;
++        }
++        return NULL;
++    }
++    int status = 0;
++    OH_UdmfData *data = OH_Pasteboard_GetData(pb, &status);
++    char *out = strdup("");
++    if (data != NULL) {
++        OH_UdsPlainText *pt = OH_UdsPlainText_Create();
++        if (pt != NULL) {
++            if (OH_UdmfData_GetPrimaryPlainText(data, pt) == 0) {
++                const char *content = OH_UdsPlainText_GetContent(pt);
++                if (content != NULL) {
++                    free(out);
++                    out = strdup(content);
++                }
++            } else if (err != NULL) {
++                *err = status != 0 ? status : -2;
++            }
++            OH_UdsPlainText_Destroy(pt);
++        }
++        OH_UdmfData_Destroy(data);
++    } else if (err != NULL) {
++        *err = status != 0 ? status : -3;
++    }
++    OH_Pasteboard_Destroy(pb);
++    return out;
++}
++
++// viva_clipboard_set_text writes plain text to the system pasteboard.
++static int viva_clipboard_set_text(const char *text) {
++    if (text == NULL) {
++        return -1;
++    }
++    OH_Pasteboard *pb = OH_Pasteboard_Create();
++    if (pb == NULL) {
++        return -2;
++    }
++    OH_UdmfData *data = OH_UdmfData_Create();
++    OH_UdmfRecord *rec = OH_UdmfRecord_Create();
++    OH_UdsPlainText *pt = OH_UdsPlainText_Create();
++    int rc = 0;
++    if (data == NULL || rec == NULL || pt == NULL) {
++        rc = -3;
++    } else {
++        rc = OH_UdsPlainText_SetContent(pt, text);
++        if (rc == 0) {
++            rc = OH_UdmfRecord_AddPlainText(rec, pt);
++        }
++        if (rc == 0) {
++            rc = OH_UdmfData_AddRecord(data, rec);
++        }
++        if (rc == 0) {
++            rc = OH_Pasteboard_SetData(pb, data);
++        }
++    }
++    if (pt != NULL) {
++        OH_UdsPlainText_Destroy(pt);
++    }
++    if (rec != NULL) {
++        OH_UdmfRecord_Destroy(rec);
++    }
++    if (data != NULL) {
++        OH_UdmfData_Destroy(data);
++    }
++    OH_Pasteboard_Destroy(pb);
++    return rc;
++}
++
++static uint32_t viva_clipboard_change_count(void) {
++    OH_Pasteboard *pb = OH_Pasteboard_Create();
++    if (pb == NULL) {
++        return 0;
++    }
++    uint32_t count = OH_Pasteboard_GetChangeCount(pb);
++    OH_Pasteboard_Destroy(pb);
++    return count;
++}
++*/
++import "C"
++
++import (
++	"errors"
++	"fmt"
++	"unsafe"
++)
++
++// NativeClipboardText reads plain text from the HarmonyOS pasteboard.
++func NativeClipboardText() (string, error) {
++	var errCode C.int
++	p := C.viva_clipboard_get_text(&errCode)
++	if p == nil {
++		if errCode != 0 {
++			return "", fmt.Errorf("ohos: pasteboard 读取失败（%d）", int(errCode))
++		}
++		return "", nil
++	}
++	defer C.free(unsafe.Pointer(p))
++	text := C.GoString(p)
++	if errCode != 0 && text == "" {
++		return "", fmt.Errorf("ohos: pasteboard 没有纯文本（status=%d）", int(errCode))
++	}
++	return text, nil
++}
++
++// SetNativeClipboardText writes plain text to the HarmonyOS pasteboard.
++func SetNativeClipboardText(text string) error {
++	if text == "" {
++		return errors.New("ohos: 剪贴板内容为空")
++	}
++	cs := C.CString(text)
++	defer C.free(unsafe.Pointer(cs))
++	rc := C.viva_clipboard_set_text(cs)
++	if rc != 0 {
++		return fmt.Errorf("ohos: pasteboard 写入失败（%d）", int(rc))
++	}
++	return nil
++}
++
++// ClipboardChangeCount reports the pasteboard's monotonic change counter.
++func ClipboardChangeCount() uint32 {
++	return uint32(C.viva_clipboard_change_count())
++}
+diff --git a/internal/platform/ohos/debug.go b/internal/platform/ohos/debug.go
+new file mode 100644
+index 0000000..22c5423
+--- /dev/null
++++ b/internal/platform/ohos/debug.go
+@@ -0,0 +1,182 @@
++package ohos
++
++import (
++	"fmt"
++	"image"
++	"image/png"
++	"os"
++	"sync"
++	"unsafe"
++
++	"github.com/vivaui/viva/gfx"
++	"github.com/vivaui/viva/internal/render"
++)
++
++/*
++#include <stdlib.h>
++
++static const char *vivaOhosGetenv(const char *key) { return getenv(key); }
++*/
++import "C"
++
++var (
++	logMu sync.Mutex
++	logFn func(format string, args ...any)
++)
++
++// SetLogger installs the host log sink (the NAPI bridge routes it to hilog).
++func SetLogger(fn func(format string, args ...any)) {
++	logMu.Lock()
++	logFn = fn
++	logMu.Unlock()
++}
++
++func logf(format string, args ...any) {
++	logMu.Lock()
++	fn := logFn
++	logMu.Unlock()
++	if fn != nil {
++		fn(format, args...)
++		return
++	}
++	fmt.Printf("[viva-ohos] "+format+"\n", args...)
++}
++
++// envVar 读环境变量。Go 的 os.Getenv 在本移植里读不到（宿主启动时 envp 传 NULL），
++// 必须用 libc 的 getenv。
++func envVar(key string) string {
++	ck := C.CString(key)
++	defer C.free(unsafe.Pointer(ck))
++	v := C.vivaOhosGetenv(ck)
++	if v == nil {
++		return ""
++	}
++	return C.GoString(v)
++}
++
++var (
++	dumpMu    sync.Mutex
++	dumpCount int
++
++	// 诊断计数：ArkTS 浮层读 DebugStats() 显示，便于没有 hilog 时排障。
++	dbgMu          sync.Mutex
++	dbgPtrIn       int
++	dbgPtrDeliv    int
++	dbgFrames      int
++	dbgLastX       float32
++	dbgLastY       float32
++	dbgLastKind    int
++	dbgLastErr     string
++	dbgAppReady    bool
++	dbgKeys        int
++	dbgLastKey     uint32
++	dbgKeyDown     bool
++	dbgScrolls     int
++	dbgScrollDX    float32
++	dbgScrollDY    float32
++)
++
++func notePointerIn(kind int, x, y float32) {
++	dbgMu.Lock()
++	dbgPtrIn++
++	dbgLastKind, dbgLastX, dbgLastY = kind, x, y
++	dbgMu.Unlock()
++}
++
++func noteKey(code uint32, pressed bool, key gfx.Key, mods gfx.Modifiers, repeat bool) {
++	dbgMu.Lock()
++	dbgKeys++
++	dbgLastKey = code
++	dbgKeyDown = pressed
++	dbgMu.Unlock()
++}
++
++func noteScroll(dx, dy float32) {
++	dbgMu.Lock()
++	dbgScrolls++
++	dbgScrollDX, dbgScrollDY = dx, dy
++	dbgMu.Unlock()
++}
++
++func notePointerDelivered() {
++	dbgMu.Lock()
++	dbgPtrDeliv++
++	dbgMu.Unlock()
++}
++
++func noteFramePresented() {
++	dbgMu.Lock()
++	dbgFrames++
++	dbgMu.Unlock()
++}
++
++func noteErr(format string, args ...any) {
++	dbgMu.Lock()
++	dbgLastErr = fmt.Sprintf(format, args...)
++	dbgMu.Unlock()
++}
++
++func noteAppReady(ok bool) {
++	dbgMu.Lock()
++	dbgAppReady = ok
++	dbgMu.Unlock()
++}
++
++// DebugStats 返回一行诊断文字（纯 ASCII），画在 Viva 页面里/由 ArkTS 浮层取用。
++func DebugStats() string {
++	dbgMu.Lock()
++	defer dbgMu.Unlock()
++	ready := 0
++	if dbgAppReady {
++		ready = 1
++	}
++	err := dbgLastErr
++	if err == "" {
++		err = "-"
++	}
++	return fmt.Sprintf("app=%d ptr=%d/%d last=%.0f,%.0f,k%d frames=%d keys=%d lastkey=%d/%d scroll=%d,%.1f,%.1f err=%s",
++		ready, dbgPtrIn, dbgPtrDeliv, dbgLastX, dbgLastY, dbgLastKind, dbgFrames,
++		dbgKeys, dbgLastKey, map[bool]int{true: 1, false: 0}[dbgKeyDown], dbgScrolls, dbgScrollDX, dbgScrollDY, err)
++}
++
++// dumpFrame 调试用：VIVA_OHOS_PNG=<路径> 时把每一帧写成 PNG（覆盖写）。
++// 只用于主机排障，真机上不设该变量即关闭。
++func dumpFrame(pix []byte, w, h int) {
++	path := envVar("VIVA_OHOS_PNG")
++	if path == "" {
++		return
++	}
++	dumpMu.Lock()
++	defer dumpMu.Unlock()
++	img := image.NewNRGBA(image.Rect(0, 0, w, h))
++	for y := 0; y < h; y++ {
++		src := pix[y*w*4 : (y+1)*w*4]
++		dst := img.Pix[y*img.Stride : y*img.Stride+w*4]
++		for x := 0; x < w*4; x += 4 {
++			r, g, b, a := src[x], src[x+1], src[x+2], src[x+3]
++			if a != 0 && a != 255 {
++				r = byte(int(r) * 255 / int(a))
++				g = byte(int(g) * 255 / int(a))
++				b = byte(int(b) * 255 / int(a))
++			}
++			dst[x], dst[x+1], dst[x+2], dst[x+3] = r, g, b, a
++		}
++	}
++	tmp := path + ".tmp"
++	f, err := os.Create(tmp)
++	if err != nil {
++		return
++	}
++	_ = png.Encode(f, img)
++	_ = f.Close()
++	_ = os.Rename(tmp, path)
++}
++
++// firstRect 调试输出用：首矩形的概要。
++func firstRect(rects []render.Rectangle) string {
++	if len(rects) == 0 {
++		return "(none)"
++	}
++	r := rects[0]
++	return fmt.Sprintf("kind=%d bounds=%+v color=%+v", r.Kind, r.Bounds, r.Color)
++}
+diff --git a/internal/platform/ohos/fonts.go b/internal/platform/ohos/fonts.go
+new file mode 100644
+index 0000000..8bd02a8
+--- /dev/null
++++ b/internal/platform/ohos/fonts.go
+@@ -0,0 +1,298 @@
++package ohos
++
++/*
++#cgo LDFLAGS: -lnative_drawing
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <native_drawing/drawing_font.h>
++#include <native_drawing/drawing_font_mgr.h>
++#include <native_drawing/drawing_text_declaration.h>
++#include <native_drawing/drawing_text_typography.h>
++#include <native_drawing/drawing_types.h>
++#include <native_drawing/drawing_typeface.h>
++
++static OH_Drawing_FontMgr *viva_font_mgr_get(void) {
++    static OH_Drawing_FontMgr *mgr = NULL;
++    if (mgr == NULL) {
++        mgr = OH_Drawing_FontMgrCreate();
++    }
++    return mgr;
++}
++
++static int viva_font_family_count(void) {
++    OH_Drawing_FontMgr *mgr = viva_font_mgr_get();
++    if (mgr == NULL) {
++        return 0;
++    }
++    return OH_Drawing_FontMgrGetFamilyCount(mgr);
++}
++
++static char *viva_font_family_at(int index) {
++    OH_Drawing_FontMgr *mgr = viva_font_mgr_get();
++    if (mgr == NULL) {
++        return NULL;
++    }
++    return OH_Drawing_FontMgrGetFamilyName(mgr, index);
++}
++
++static void viva_font_family_free(char *name) {
++    if (name != NULL) {
++        OH_Drawing_FontMgrDestroyFamilyName(name);
++    }
++}
++
++// Measures text with the given family (family == "" uses the system default).
++static float viva_font_measure_family(const char *text, float px, int bold, const char *family) {
++    if (text == NULL || *text == '\0' || px <= 0) {
++        return 0;
++    }
++    OH_Drawing_Font *f = OH_Drawing_FontCreate();
++    if (f == NULL) {
++        return 0;
++    }
++    OH_Drawing_FontSetTextSize(f, px);
++    if (bold) {
++        OH_Drawing_FontSetFakeBoldText(f, true);
++    }
++    if (family != NULL && *family != '\0') {
++        OH_Drawing_FontMgr *mgr = viva_font_mgr_get();
++        if (mgr != NULL) {
++            OH_Drawing_FontStyleStruct st;
++            memset(&st, 0, sizeof(st));
++            st.weight = bold ? FONT_WEIGHT_700 : FONT_WEIGHT_400;
++            st.width = FONT_WIDTH_NORMAL;
++            st.slant = FONT_STYLE_NORMAL;
++            OH_Drawing_Typeface *tf = OH_Drawing_FontMgrMatchFamilyStyle(mgr, family, st);
++            if (tf != NULL) {
++                OH_Drawing_FontSetTypeface(f, tf);
++                OH_Drawing_TypefaceDestroy(tf);
++            }
++        }
++    }
++    float width = 0;
++    OH_Drawing_FontMeasureText(f, text, strlen(text), TEXT_ENCODING_UTF8, NULL, &width);
++    OH_Drawing_FontDestroy(f);
++    return width;
++}
++
++// Returns the number of distinct weights of a family (100..900), or 0.
++static int viva_font_family_weights(const char *family, int *out, int max) {
++    if (family == NULL || *family == '\0' || out == NULL || max <= 0) {
++        return 0;
++    }
++    OH_Drawing_FontMgr *mgr = viva_font_mgr_get();
++    if (mgr == NULL) {
++        return 0;
++    }
++    OH_Drawing_FontStyleSet *set = OH_Drawing_FontMgrMatchFamily(mgr, family);
++    if (set == NULL) {
++        return 0;
++    }
++    int count = OH_Drawing_FontStyleSetCount(set);
++    int n = 0;
++    for (int i = 0; i < count && n < max; i++) {
++        char *style_name = NULL;
++        OH_Drawing_FontStyleStruct st = OH_Drawing_FontStyleSetGetStyle(set, i, &style_name);
++        if (style_name != NULL) {
++            OH_Drawing_FontStyleSetFreeStyleName(&style_name);
++        }
++        int raw = (int)st.weight;
++        int weight = raw >= 100 ? raw : 100 * (raw + 1);
++        int seen = 0;
++        for (int k = 0; k < n; k++) {
++            if (out[k] == weight) {
++                seen = 1;
++                break;
++            }
++        }
++        if (!seen) {
++            out[n++] = weight;
++        }
++    }
++    OH_Drawing_FontMgrDestroyFontStyleSet(set);
++    return n;
++}
++
++static int viva_font_is_monospace(const char *family) {
++    if (family == NULL || *family == '\0') {
++        return 0;
++    }
++    float narrow = viva_font_measure_family("iiii", 20.0f, 0, family);
++    float wide = viva_font_measure_family("WWWW", 20.0f, 0, family);
++    if (narrow <= 0 || wide <= 0) {
++        return 0;
++    }
++    float diff = narrow > wide ? narrow - wide : wide - narrow;
++    return diff <= 0.01f * wide ? 1 : 0;
++}
++
++static int viva_font_has_cjk(const char *family) {
++    if (family == NULL || *family == '\0') {
++        return 0;
++    }
++    float w = viva_font_measure_family("中文", 20.0f, 0, family);
++    return w > 0 ? 1 : 0;
++}
++*/
++import "C"
++
++import (
++	"sort"
++	"strings"
++	"sync"
++	"unsafe"
++
++	"github.com/vivaui/viva/gfx"
++)
++
++// FontFamilyInfo is one installed font family with its coarse properties.
++type FontFamilyInfo struct {
++	Name      string
++	Monospace bool
++	Symbol    bool
++	CJK       bool
++}
++
++var (
++	fontListOnce sync.Once
++	fontList     []FontFamilyInfo
++	monoList     []string
++)
++
++func loadFontFamilies() {
++	fontListOnce.Do(func() {
++		count := int(C.viva_font_family_count())
++		seen := make(map[string]bool)
++		for i := 0; i < count; i++ {
++			nameC := C.viva_font_family_at(C.int(i))
++			if nameC == nil {
++				continue
++			}
++			name := C.GoString(nameC)
++			C.viva_font_family_free(nameC)
++			name = strings.TrimSpace(name)
++			if name == "" || seen[name] {
++				continue
++			}
++			seen[name] = true
++			cn := C.CString(name)
++			mono := C.viva_font_is_monospace(cn) != 0
++			cjk := C.viva_font_has_cjk(cn) != 0
++			C.free(unsafe.Pointer(cn))
++			lower := strings.ToLower(name)
++			symbol := strings.Contains(lower, "symbol") || strings.Contains(lower, "icon") ||
++				strings.Contains(lower, "emoji") || strings.Contains(lower, "notdef") ||
++				!cjk && strings.Contains(lower, "dingbat")
++			if lower == "notdef" {
++				continue
++			}
++			fontList = append(fontList, FontFamilyInfo{Name: name, Monospace: mono, Symbol: symbol, CJK: cjk})
++		}
++		sort.SliceStable(fontList, func(i, j int) bool { return fontList[i].Name < fontList[j].Name })
++		for _, info := range fontList {
++			if !info.Monospace || info.Symbol {
++				continue
++			}
++			lower := strings.ToLower(info.Name)
++			if lower == "monospace" || strings.Contains(lower, "mono") || strings.Contains(lower, "code") ||
++				strings.Contains(lower, "courier") {
++				monoList = append(monoList, info.Name)
++			}
++		}
++		if len(monoList) == 0 {
++			for _, info := range fontList {
++				if info.Monospace && !info.Symbol {
++					monoList = append(monoList, info.Name)
++				}
++			}
++		}
++		// Prefer the generic "monospace" family and defer digit-only faces.
++		sort.SliceStable(monoList, func(i, j int) bool {
++			rank := func(name string) int {
++				lower := strings.ToLower(name)
++				if lower == "monospace" {
++					return 0
++				}
++				if strings.Contains(lower, "digit") {
++					return 2
++				}
++				return 1
++			}
++			ri, rj := rank(monoList[i]), rank(monoList[j])
++			if ri != rj {
++				return ri < rj
++			}
++			return monoList[i] < monoList[j]
++		})
++	})
++}
++
++// FontFamilies lists all installed font families.
++func FontFamilies() []string {
++	loadFontFamilies()
++	out := make([]string, 0, len(fontList))
++	for _, info := range fontList {
++		out = append(out, info.Name)
++	}
++	return out
++}
++
++// MonospaceFamilies lists installed fixed-pitch families.
++func MonospaceFamilies() []string {
++	loadFontFamilies()
++	return append([]string(nil), monoList...)
++}
++
++// FontFamilyInfos returns each family with monospace/symbol/CJK flags.
++func FontFamilyInfos() []FontFamilyInfo {
++	loadFontFamilies()
++	return append([]FontFamilyInfo(nil), fontList...)
++}
++
++// defaultMonoFamily is the first fixed-pitch family the system offers, falling
++// back to the system default when none is found.
++func defaultMonoFamily() string {
++	loadFontFamilies()
++	if len(monoList) > 0 {
++		return monoList[0]
++	}
++	return ""
++}
++
++func familyWeights(family string) []int {
++	if family == "" {
++		return nil
++	}
++	cf := C.CString(family)
++	defer C.free(unsafe.Pointer(cf))
++	var out [16]C.int
++	n := int(C.viva_font_family_weights(cf, &out[0], C.int(len(out))))
++	if n <= 0 {
++		return nil
++	}
++	weights := make([]int, 0, n)
++	for i := 0; i < n; i++ {
++		weights = append(weights, int(out[i]))
++	}
++	sort.Ints(weights)
++	return weights
++}
++
++// FontWeights lists the installed weights of a family, or nil when unknown.
++func FontWeights(family string) []int { return familyWeights(family) }
++
++// MonoFaceWeights lists the weights of a fixed-pitch face.
++func MonoFaceWeights(face gfx.MonoFace) []int {
++	family := gfx.MonoFamilyName(face)
++	if family == "" {
++		family = defaultMonoFamily()
++	}
++	weights := familyWeights(family)
++	if len(weights) == 0 {
++		return []int{400, 700}
++	}
++	return weights
++}
+diff --git a/internal/platform/ohos/host.go b/internal/platform/ohos/host.go
+new file mode 100644
+index 0000000..0f90058
+--- /dev/null
++++ b/internal/platform/ohos/host.go
+@@ -0,0 +1,97 @@
++package ohos
++
++/*
++#include <stdlib.h>
++
++typedef void (*viva_window_action_fn)(const char *action);
++
++static viva_window_action_fn viva_window_action_sink;
++
++void vivaSetWindowActionSink(void *fn) {
++    viva_window_action_sink = (viva_window_action_fn)fn;
++}
++
++static void viva_request_window_action(const char *action) {
++    if (viva_window_action_sink != NULL && action != NULL) {
++        viva_window_action_sink(action);
++    }
++}
++*/
++import "C"
++
++import (
++	"strconv"
++	"unsafe"
++)
++
++// SetWindowActionSink installs the host callback that carries requested window
++// actions (minimize, maximize, close) to the ArkUI side. Called once by the
++// bridge with a C function pointer.
++func SetWindowActionSink(fn unsafe.Pointer) {
++	C.vivaSetWindowActionSink(fn)
++}
++
++func requestWindowAction(action string) {
++	cs := C.CString(action)
++	defer C.free(unsafe.Pointer(cs))
++	C.viva_request_window_action(cs)
++}
++
++// SetMaximized is called by the host when the native window changes its
++// maximized state.
++func SetMaximized(maximized bool) {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		return
++	}
++	app.post(func() {
++		if w := app.windowByID(0); w != nil {
++			w.setMaximized(maximized)
++		}
++	})
++}
++
++func (w *window) setMaximized(maximized bool) {
++	if w.maximized == maximized {
++		return
++	}
++	w.maximized = maximized
++	if w.cfg.OnMaximize != nil {
++		w.cfg.OnMaximize(maximized)
++	}
++	if w.cfg.OnAppRedraw != nil {
++		frame, err := w.cfg.OnAppRedraw()
++		if err == nil {
++			w.showFrame(frame)
++		}
++	}
++}
++
++// requestWindowAction sends a titlebar action for this window: the main window
++// uses the plain action name, subwindows prefix the window id so the host acts
++// on the right NativeWindow.
++func (w *window) requestWindowAction(action string) {
++	if w.id == 0 {
++		requestWindowAction(action)
++		return
++	}
++	requestWindowAction("win\t" + strconv.Itoa(w.id) + "\t" + action)
++}
++
++func (w *window) requestClose() {
++	if w.cfg.OnCloseRequest != nil {
++		w.cfg.OnCloseRequest(func() { w.performClose() })
++		return
++	}
++	w.performClose()
++}
++
++func (w *window) performClose() {
++	if w.id == 0 {
++		requestWindowAction("close")
++		return
++	}
++	requestWindowAction("cmd:closeWindow\t" + strconv.Itoa(w.id))
++}
+diff --git a/internal/platform/ohos/hostcall.go b/internal/platform/ohos/hostcall.go
+new file mode 100644
+index 0000000..e9b3c7e
+--- /dev/null
++++ b/internal/platform/ohos/hostcall.go
+@@ -0,0 +1,420 @@
++package ohos
++
++/*
++#include <stdlib.h>
++
++typedef char *(*viva_host_call_fn)(const char *method, const char *args);
++
++static viva_host_call_fn viva_host_call_sink;
++
++void vivaSetHostCallSink(void *fn) {
++    viva_host_call_sink = (viva_host_call_fn)fn;
++}
++
++static char *viva_host_call(const char *method, const char *args) {
++    if (viva_host_call_sink == NULL) {
++        return NULL;
++    }
++    return viva_host_call_sink(method, args);
++}
++*/
++import "C"
++
++import (
++	"errors"
++	"fmt"
++	"net/url"
++	"strconv"
++	"strings"
++	"sync"
++	"unsafe"
++
++)
++
++// Host calls are synchronous request/reply round trips into the ArkUI side:
++// the Go event loop blocks on the Go side while ArkTS shows a picker or touches
++// preferences and answers with hostReply. Responses are "status\tfield\t...".
++// status: 0 ok, 1 canceled, 2 error, 3 not found.
++
++var errHostCallUnavailable = errors.New("ohos: ArkTS host bridge is not available")
++
++// SetHostCallSink installs the C function the bridge uses to forward a host
++// call. Called once by the NAPI bridge.
++func SetHostCallSink(fn unsafe.Pointer) {
++	C.vivaSetHostCallSink(fn)
++}
++
++// escapeArg percent-encodes every byte outside the RFC 3986 unreserved set, so
++// the result is safe inside a tab-separated host message and decodeURIComponent
++// decodes it on the ArkTS side.
++func escapeArg(value string) string {
++	const hex = "0123456789ABCDEF"
++	var b strings.Builder
++	b.Grow(len(value))
++	for i := 0; i < len(value); i++ {
++		c := value[i]
++		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
++			c == '-' || c == '_' || c == '.' || c == '~' {
++			b.WriteByte(c)
++			continue
++		}
++		b.WriteByte('%')
++		b.WriteByte(hex[c>>4])
++		b.WriteByte(hex[c&0x0f])
++	}
++	return b.String()
++}
++
++func unescapeArg(value string) string {
++	if decoded, err := url.PathUnescape(value); err == nil {
++		return decoded
++	}
++	return value
++}
++
++// CallHost exposes the synchronous host bridge for platform entry points.
++func CallHost(method string, fields ...string) (int, []string, error) {
++	return hostCall(method, fields...)
++}
++
++func hostCall(method string, fields ...string) (int, []string, error) {
++	escaped := make([]string, len(fields))
++	for i, field := range fields {
++		escaped[i] = escapeArg(field)
++	}
++	cm := C.CString(method)
++	ca := C.CString(strings.Join(escaped, "\t"))
++	defer C.free(unsafe.Pointer(cm))
++	defer C.free(unsafe.Pointer(ca))
++	raw := C.viva_host_call(cm, ca)
++	if raw == nil {
++		return 2, nil, errHostCallUnavailable
++	}
++	defer C.free(unsafe.Pointer(raw))
++	reply := C.GoString(raw)
++	parts := strings.Split(reply, "\t")
++	status, err := strconv.Atoi(parts[0])
++	if err != nil {
++		return 2, nil, fmt.Errorf("ohos: malformed host reply %q", reply)
++	}
++	out := make([]string, 0, len(parts)-1)
++	for _, field := range parts[1:] {
++		out = append(out, unescapeArg(field))
++	}
++	return status, out, nil
++}
++
++func callHostPaths(method string, fields ...string) ([]string, error) {
++	status, payload, err := hostCall(method, fields...)
++	if err != nil {
++		return nil, err
++	}
++	switch status {
++	case 0:
++		paths := make([]string, 0, len(payload))
++		for _, path := range payload {
++			if path != "" {
++				paths = append(paths, path)
++			}
++		}
++		return paths, nil
++	case 1:
++		return nil, ErrCanceled
++	default:
++		message := ""
++		if len(payload) > 0 {
++			message = payload[0]
++		}
++		return nil, fmt.Errorf("ohos: %s failed: %s", method, message)
++	}
++}
++
++// ErrCanceled reports that the user dismissed a picker. The app layer maps it
++// to its own canceled error.
++var ErrCanceled = errors.New("ohos: canceled")
++
++func filterFields(filters []FileFilter) []string {
++	fields := make([]string, 0, len(filters)*2)
++	for _, filter := range filters {
++		fields = append(fields, filter.Name, filter.Pattern)
++	}
++	return fields
++}
++
++// FileFilter mirrors app.FileFilter for the host call arguments.
++type FileFilter struct {
++	Name    string
++	Pattern string
++}
++
++// OpenFiles presents the system document picker for one or more files.
++func OpenFiles(title, initialDir string, filters []FileFilter, allowMultiple bool) ([]string, error) {
++	multiple := "0"
++	if allowMultiple {
++		multiple = "1"
++	}
++	fields := append([]string{title, initialDir, multiple}, filterFields(filters)...)
++	return callHostPaths("openFiles", fields...)
++}
++
++// OpenDirectories presents the system folder picker.
++func OpenDirectories(title, initialDir string, multiple bool) ([]string, error) {
++	flag := "0"
++	if multiple {
++		flag = "1"
++	}
++	return callHostPaths("openDirectories", title, initialDir, flag)
++}
++
++// SaveFile presents the system save picker and returns the chosen path.
++func SaveFile(title, suggestedName, defaultExtension string, filters []FileFilter) (string, error) {
++	fields := append([]string{title, suggestedName, defaultExtension}, filterFields(filters)...)
++	paths, err := callHostPaths("saveFile", fields...)
++	if err != nil {
++		return "", err
++	}
++	if len(paths) == 0 {
++		return "", errors.New("ohos: save picker returned no path")
++	}
++	return paths[0], nil
++}
++
++// OpenURL asks the system to open a URL in the default application.
++func OpenURL(target string) error {
++	status, payload, err := hostCall("openURL", target)
++	if err != nil {
++		return err
++	}
++	if status != 0 {
++		message := ""
++		if len(payload) > 0 {
++			message = payload[0]
++		}
++		return fmt.Errorf("ohos: openURL failed: %s", message)
++	}
++	return nil
++}
++
++// RevealPath asks the system file manager to show the folder holding path.
++func RevealPath(path string) error {
++	status, payload, err := hostCall("revealPath", path)
++	if err != nil {
++		return err
++	}
++	if status != 0 {
++		message := ""
++		if len(payload) > 0 {
++			message = payload[0]
++		}
++		return fmt.Errorf("ohos: revealPath failed: %s", message)
++	}
++	return nil
++}
++
++// SecretStore implementation backed by ArkTS preferences in the host.
++var (
++	secretStoreMu sync.Mutex
++)
++
++func secretField(service, account string) (string, string) {
++	// ArkTS builds the preferences key from the already-escaped service and
++	// account strings; send a form it can use directly.
++	return escapeArg(service), escapeArg(account)
++}
++
++// StoreSecret writes a secret through the ArkTS preferences-backed store.
++func StoreSecret(service, account string, secret []byte) error {
++	svc, acc := secretField(service, account)
++	status, payload, err := hostCall("secretStore", svc, acc, hexEncode(secret))
++	if err != nil {
++		return err
++	}
++	if status != 0 {
++		return hostSecretError(payload)
++	}
++	return nil
++}
++
++// LoadSecret reads a secret; missing entries report ErrSecretNotFound.
++func LoadSecret(service, account string) ([]byte, error) {
++	svc, acc := secretField(service, account)
++	status, payload, err := hostCall("secretLoad", svc, acc)
++	if err != nil {
++		return nil, err
++	}
++	switch status {
++	case 0:
++		value := ""
++		if len(payload) > 0 {
++			value = payload[0]
++		}
++		data, err := hexDecode(value)
++		if err != nil {
++			return nil, err
++		}
++		return data, nil
++	case 3:
++		return nil, ErrSecretNotFound
++	default:
++		return nil, hostSecretError(payload)
++	}
++}
++
++// DeleteSecret removes a secret.
++func DeleteSecret(service, account string) error {
++	svc, acc := secretField(service, account)
++	status, payload, err := hostCall("secretDelete", svc, acc)
++	if err != nil {
++		return err
++	}
++	if status != 0 {
++		return hostSecretError(payload)
++	}
++	return nil
++}
++
++var (
++	// ErrSecretNotFound is wrapped by the app package's error of the same name.
++	ErrSecretNotFound = errors.New("ohos: secret not found")
++)
++
++func hostSecretError(payload []string) error {
++	message := ""
++	if len(payload) > 0 {
++		message = payload[0]
++	}
++	return fmt.Errorf("ohos: secret store unavailable: %s", message)
++}
++
++func hexEncode(data []byte) string {
++	const digits = "0123456789abcdef"
++	out := make([]byte, len(data)*2)
++	for i, b := range data {
++		out[i*2] = digits[b>>4]
++		out[i*2+1] = digits[b&0x0f]
++	}
++	return string(out)
++}
++
++func hexDecode(text string) ([]byte, error) {
++	if len(text)%2 != 0 {
++		return nil, fmt.Errorf("ohos: malformed secret hex")
++	}
++	out := make([]byte, len(text)/2)
++	for i := 0; i < len(out); i++ {
++		hi, ok1 := hexDigit(text[i*2])
++		lo, ok2 := hexDigit(text[i*2+1])
++		if !ok1 || !ok2 {
++			return nil, fmt.Errorf("ohos: malformed secret hex")
++		}
++		out[i] = hi<<4 | lo
++	}
++	return out, nil
++}
++
++func hexDigit(c byte) (byte, bool) {
++	switch {
++	case c >= '0' && c <= '9':
++		return c - '0', true
++	case c >= 'a' && c <= 'f':
++		return c - 'a' + 10, true
++	case c >= 'A' && c <= 'F':
++		return c - 'A' + 10, true
++	}
++	return 0, false
++}
++
++// KeepAwake asks the host to keep the screen on while name is held. The
++// returned function releases it.
++func KeepAwake(name string) (func(), error) {
++	_ = name
++	requestWindowAction("cmd:keepawake\t1")
++	var once sync.Once
++	return func() {
++		once.Do(func() { requestWindowAction("cmd:keepawake\t0") })
++	}, nil
++}
++
++// PlaySystemSound asks the ArkTS host to play a system sound.
++func PlaySystemSound(kind int) error {
++	requestWindowAction("cmd:sound\t" + strconv.Itoa(kind))
++	return nil
++}
++
++// CanOpenLink reports whether some installed application can open scheme://.
++func CanOpenLink(scheme string) (bool, error) {
++	status, payload, err := hostCall("canOpenLink", scheme)
++	if err != nil {
++		return false, err
++	}
++	if status != 0 || len(payload) == 0 {
++		return false, nil
++	}
++	return payload[0] == "1", nil
++}
++
++// ClaimScheme records the scheme in the host's preference store. HarmonyOS
++// routes links by the static manifest declaration, so this keeps the app's
++// preference state in sync with what the user asked for.
++func ClaimScheme(scheme string) error {
++	status, payload, err := hostCall("schemeClaim", scheme)
++	if err != nil {
++		return err
++	}
++	if status != 0 {
++		msg := ""
++		if len(payload) > 0 {
++			msg = payload[0]
++		}
++		return fmt.Errorf("ohos: claim scheme failed: %s", msg)
++	}
++	return nil
++}
++
++// ReleaseScheme removes the recorded scheme preference.
++func ReleaseScheme(scheme string) error {
++	status, payload, err := hostCall("schemeRelease", scheme)
++	if err != nil {
++		return err
++	}
++	if status != 0 {
++		msg := ""
++		if len(payload) > 0 {
++			msg = payload[0]
++		}
++		return fmt.Errorf("ohos: release scheme failed: %s", msg)
++	}
++	return nil
++}
++
++// SchemeRouteInfo is the host's view of a custom URL scheme handler.
++type SchemeRouteInfo struct {
++	Handler string
++	ThisApp bool
++}
++
++// QuerySchemeRoute reports whether the scheme is claimed by this app or can be
++// opened by another application.
++func QuerySchemeRoute(scheme string) (SchemeRouteInfo, error) {
++	status, payload, err := hostCall("schemeRoute", scheme)
++	if err != nil {
++		return SchemeRouteInfo{}, err
++	}
++	if status != 0 {
++		return SchemeRouteInfo{}, fmt.Errorf("ohos: scheme route query failed")
++	}
++	info := SchemeRouteInfo{}
++	if len(payload) > 0 {
++		info.Handler = payload[0]
++	}
++	if len(payload) > 1 && payload[1] == "1" {
++		info.ThisApp = true
++	}
++	return info, nil
++}
++
++// SendNotification asks the ArkTS host to publish a local notification.
++func SendNotification(title, body string) error {
++	requestWindowAction("cmd:notify\t" + escapeArg(title) + "\t" + escapeArg(body))
++	return nil
++}
+diff --git a/internal/platform/ohos/input.go b/internal/platform/ohos/input.go
+new file mode 100644
+index 0000000..33b17ea
+--- /dev/null
++++ b/internal/platform/ohos/input.go
+@@ -0,0 +1,562 @@
++package ohos
++
++import (
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/vivaui/viva/gfx"
++	"github.com/vivaui/viva/internal/input"
++	"github.com/vivaui/viva/internal/platform"
++)
++
++// OHOS key codes (multimodalinput/oh_key_code.h).
++const (
++	keyCodeUnknown     = -1
++	keyCodeDpadUp      = 2012
++	keyCodeDpadDown    = 2013
++	keyCodeDpadLeft    = 2014
++	keyCodeDpadRight   = 2015
++	keyCodeDpadCenter  = 2016
++	keyCodeA           = 2017
++	keyCodeZ           = 2042
++	keyCodeComma       = 2043
++	keyCodePeriod      = 2044
++	keyCodeAltLeft     = 2045
++	keyCodeAltRight    = 2046
++	keyCodeShiftLeft   = 2047
++	keyCodeShiftRight  = 2048
++	keyCodeTab         = 2049
++	keyCodeSpace       = 2050
++	keyCodeEnter       = 2054
++	keyCodeDel         = 2055 // backspace
++	keyCodeGrave       = 2056
++	keyCodeMinus       = 2057
++	keyCodeEquals      = 2058
++	keyCodeLeftBracket = 2059
++	keyCodeRightBrack  = 2060
++	keyCodeBackslash   = 2061
++	keyCodeSemicolon   = 2062
++	keyCodeApostrophe  = 2063
++	keyCodeSlash       = 2064
++	keyCodeAt          = 2065
++	keyCodePlus        = 2066
++	keyCodePageUp      = 2068
++	keyCodePageDown    = 2069
++	keyCodeEscape      = 2070
++	keyCodeForwardDel  = 2071
++	keyCodeCtrlLeft    = 2072
++	keyCodeCtrlRight   = 2073
++	keyCodeCapsLock    = 2074
++	keyCodeScrollLock  = 2075
++	keyCodeMetaLeft    = 2076
++	keyCodeMetaRight   = 2077
++	keyCodeMoveHome    = 2081
++	keyCodeMoveEnd     = 2082
++	keyCodeInsert      = 2083
++	keyCodeF1          = 2090
++	keyCodeF12         = 2101
++	keyCodeNumLock     = 2102
++	keyCodeNumpad0     = 2103
++	keyCodeNumpad9     = 2112
++	keyCodeNumpadDiv   = 2113
++	keyCodeNumpadMul   = 2114
++	keyCodeNumpadSub   = 2115
++	keyCodeNumpadAdd   = 2116
++	keyCodeNumpadDot   = 2117
++	keyCodeNumpadComma = 2118
++	keyCodeNumpadEnter = 2119
++)
++
++// ohosKeyInfo is one physical key's Viva identity and (for printable keys) its
++// base and shifted characters on a US layout.
++type ohosKeyInfo struct {
++	key       gfx.Key
++	base      string
++	shifted   string
++	printable bool
++}
++
++func runeString(r rune) string { return string([]rune{r}) }
++
++func mapOHOSKey(code int32) ohosKeyInfo {
++	switch {
++	case code >= keyCodeA && code <= keyCodeZ:
++		r := rune('a' + (code - keyCodeA))
++		return ohosKeyInfo{base: runeString(r), shifted: runeString(r - 32), printable: true}
++	case code >= 2000 && code <= 2009: // KEYCODE_0 .. KEYCODE_9
++		digit := int(code - 2000)
++		shifted := ")!@#$%^&*("
++		return ohosKeyInfo{base: string(rune('0' + digit)), shifted: shifted[digit : digit+1], printable: true}
++	case code >= keyCodeNumpad0 && code <= keyCodeNumpad9:
++		digit := int(code - keyCodeNumpad0)
++		return ohosKeyInfo{base: string(rune('0' + digit)), shifted: string(rune('0' + digit)), printable: true}
++	case code >= keyCodeF1 && code <= keyCodeF12:
++		return ohosKeyInfo{key: gfx.KeyF1 + gfx.Key(code-keyCodeF1)}
++	}
++	switch code {
++	case keyCodeSpace:
++		return ohosKeyInfo{key: gfx.KeySpace, base: " ", shifted: " ", printable: true}
++	case keyCodeTab:
++		return ohosKeyInfo{key: gfx.KeyTab}
++	case keyCodeEnter, keyCodeNumpadEnter, keyCodeDpadCenter:
++		return ohosKeyInfo{key: gfx.KeyEnter}
++	case keyCodeEscape:
++		return ohosKeyInfo{key: gfx.KeyEscape}
++	case keyCodeDpadLeft:
++		return ohosKeyInfo{key: gfx.KeyLeft}
++	case keyCodeDpadRight:
++		return ohosKeyInfo{key: gfx.KeyRight}
++	case keyCodeDpadUp:
++		return ohosKeyInfo{key: gfx.KeyUp}
++	case keyCodeDpadDown:
++		return ohosKeyInfo{key: gfx.KeyDown}
++	case keyCodeMoveHome:
++		return ohosKeyInfo{key: gfx.KeyHome}
++	case keyCodeMoveEnd:
++		return ohosKeyInfo{key: gfx.KeyEnd}
++	case keyCodeDel:
++		return ohosKeyInfo{key: gfx.KeyBackspace}
++	case keyCodeForwardDel:
++		return ohosKeyInfo{key: gfx.KeyDelete}
++	case keyCodePageUp:
++		return ohosKeyInfo{key: gfx.KeyPageUp}
++	case keyCodePageDown:
++		return ohosKeyInfo{key: gfx.KeyPageDown}
++	case keyCodeInsert:
++		return ohosKeyInfo{key: gfx.KeyInsert}
++	case keyCodeShiftLeft:
++		return ohosKeyInfo{key: gfx.KeyShiftLeft}
++	case keyCodeShiftRight:
++		return ohosKeyInfo{key: gfx.KeyShiftRight}
++	case keyCodeCtrlLeft:
++		return ohosKeyInfo{key: gfx.KeyControlLeft}
++	case keyCodeCtrlRight:
++		return ohosKeyInfo{key: gfx.KeyControlRight}
++	case keyCodeAltLeft:
++		return ohosKeyInfo{key: gfx.KeyAltLeft}
++	case keyCodeAltRight:
++		return ohosKeyInfo{key: gfx.KeyAltRight}
++	case keyCodeMetaLeft:
++		return ohosKeyInfo{key: gfx.KeyMetaLeft}
++	case keyCodeMetaRight:
++		return ohosKeyInfo{key: gfx.KeyMetaRight}
++	case keyCodeCapsLock:
++		return ohosKeyInfo{key: gfx.KeyCapsLock}
++	case keyCodeComma, keyCodeNumpadComma:
++		return ohosKeyInfo{base: ",", shifted: "<", printable: true}
++	case keyCodePeriod, keyCodeNumpadDot:
++		return ohosKeyInfo{base: ".", shifted: ">", printable: true}
++	case keyCodeGrave:
++		return ohosKeyInfo{base: "`", shifted: "~", printable: true}
++	case keyCodeMinus, keyCodeNumpadSub:
++		return ohosKeyInfo{base: "-", shifted: "_", printable: true}
++	case keyCodeEquals:
++		return ohosKeyInfo{base: "=", shifted: "+", printable: true}
++	case keyCodeLeftBracket:
++		return ohosKeyInfo{base: "[", shifted: "{", printable: true}
++	case keyCodeRightBrack:
++		return ohosKeyInfo{base: "]", shifted: "}", printable: true}
++	case keyCodeBackslash:
++		return ohosKeyInfo{base: "\\", shifted: "|", printable: true}
++	case keyCodeSemicolon:
++		return ohosKeyInfo{base: ";", shifted: ":", printable: true}
++	case keyCodeApostrophe:
++		return ohosKeyInfo{base: "'", shifted: "\"", printable: true}
++	case keyCodeSlash, keyCodeNumpadDiv:
++		return ohosKeyInfo{base: "/", shifted: "?", printable: true}
++	case keyCodeAt:
++		return ohosKeyInfo{base: "@", shifted: "@", printable: true}
++	case keyCodePlus, keyCodeNumpadAdd:
++		return ohosKeyInfo{base: "+", shifted: "+", printable: true}
++	case keyCodeNumpadMul:
++		return ohosKeyInfo{base: "*", shifted: "*", printable: true}
++	}
++	return ohosKeyInfo{}
++}
++
++// modifierBit returns the modifier bit a key sets while held.
++func modifierBit(key gfx.Key) input.Modifiers {
++	if !key.IsModifier() {
++		return 0
++	}
++	return key.Modifier()
++}
++
++var (
++	lockMu   sync.Mutex
++	lockKeys gfx.LockKeys
++)
++
++func noteLockKeys(caps, num, scroll bool) {
++	lockMu.Lock()
++	lockKeys = gfx.LockKeys{CapsLock: caps, NumLock: num, ScrollLock: scroll}
++	lockMu.Unlock()
++}
++
++// LockKeys returns the lock-key state reported by the most recent key event.
++func LockKeys() gfx.LockKeys {
++	lockMu.Lock()
++	defer lockMu.Unlock()
++	return lockKeys
++}
++
++func isASCIIDigit(text string) bool {
++	return len(text) == 1 && text[0] >= '0' && text[0] <= '9'
++}
++
++// PointerEx forwards one pointer event from the host. kind is 0=down, 1=move,
++// 2=up, 3=exit, 4=cancel. button matches gfx.PointerButton, device matches
++// gfx.PointerDevice.
++func PointerEx(windowID, kind, button, device int, x, y, screenX, screenY float64, mods uint8, pointerID int32) {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		noteErr("app 尚未就绪")
++		return
++	}
++	app.post(func() { app.pointerEx(windowID, kind, button, device, float32(x), float32(y), float32(screenX), float32(screenY), gfx.Modifiers(mods), pointerID) })
++}
++
++// Pointer is the legacy 3-argument entry kept for the old bridge ABI.
++func Pointer(kind int, x, y float32) {
++	button := int(gfx.PointerButtonPrimary)
++	if kind == 1 {
++		button = int(gfx.PointerButtonNone)
++	}
++	PointerEx(0, kind, button, int(gfx.PointerMouse), float64(x), float64(y), float64(x), float64(y), 0, 0)
++}
++
++// Key forwards one keyboard event. pressed is true for KeyType.Down; mods are
++// Viva modifier bits; unicode is the key's Unicode value (0 when unknown).
++func Key(windowID int, pressed bool, keyCode int32, mods uint8, unicode int32, capsLock, numLock, scrollLock bool) {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		return
++	}
++	app.post(func() { app.keyEvent(windowID, pressed, keyCode, gfx.Modifiers(mods), unicode, capsLock, numLock, scrollLock) })
++}
++
++// Scroll forwards one wheel/touchpad scroll event, in device pixels.
++func Scroll(windowID int, x, y, dx, dy float64, mods uint8, precise bool, phase uint8) {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		return
++	}
++	app.post(func() { app.scrollEvent(windowID, float32(x), float32(y), float32(dx), float32(dy), gfx.Modifiers(mods), precise, gfx.ScrollPhase(phase)) })
++}
++
++// Resize tells the running window that its surface changed size (in physical
++// pixels). The application is asked to lay out again for the new size.
++func Resize(windowID, width, height int) {
++	if width <= 0 || height <= 0 {
++		return
++	}
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		surfaceStateMu.Lock()
++		pendingW, pendingH = width, height
++		surfaceStateMu.Unlock()
++		return
++	}
++	app.post(func() { app.resize(windowID, width, height) })
++}
++
++func (app *application) pointerEx(windowID, kind, button, device int, x, y, screenX, screenY float32, mods gfx.Modifiers, pointerID int32) {
++	w := app.windowByID(windowID)
++	if w == nil {
++		noteErr("窗口尚未建立")
++		return
++	}
++	notePointerIn(kind, x, y)
++	w.pointerEx(kind, button, device, x, y, screenX, screenY, mods, pointerID)
++}
++
++func (app *application) keyEvent(windowID int, pressed bool, keyCode int32, mods gfx.Modifiers, unicode int32, capsLock, numLock, scrollLock bool) {
++	w := app.windowByID(windowID)
++	if w == nil {
++		return
++	}
++	w.keyEvent(pressed, keyCode, mods, unicode, capsLock, numLock, scrollLock)
++}
++
++func (app *application) scrollEvent(windowID int, x, y, dx, dy float32, mods gfx.Modifiers, precise bool, phase gfx.ScrollPhase) {
++	w := app.windowByID(windowID)
++	if w == nil {
++		return
++	}
++	w.scrollEvent(x, y, dx, dy, mods, precise, phase)
++}
++
++func (app *application) resize(windowID, width, height int) {
++	w := app.windowByID(windowID)
++	if w == nil {
++		return
++	}
++	w.resize(width, height)
++}
++
++// pointerEx applies one normalized pointer event.
++func (w *window) pointerEx(kind, button, device int, x, y, screenX, screenY float32, mods gfx.Modifiers, pointerID int32) {
++	scale := w.size.Scale
++	if scale <= 0 {
++		scale = displayScale()
++	}
++	if scale > 0 && scale != 1 {
++		x, y, screenX, screenY = x/scale, y/scale, screenX/scale, screenY/scale
++	}
++	if w.suppressPointer {
++		if kind == 2 || kind == 3 || kind == 4 {
++			w.suppressPointer = false
++		}
++		return
++	}
++	if w.moveDragArmed {
++		switch kind {
++		case 1:
++			dx, dy := x-w.moveDragX, y-w.moveDragY
++			if dx > 8 || dx < -8 || dy > 8 || dy < -8 {
++				w.moveDragArmed = false
++				w.requestWindowAction("move")
++				if w.cfg.OnPointer != nil {
++					frame, err := w.cfg.OnPointer(platform.PointerEvent{Kind: platform.PointerCancel})
++					if err == nil {
++						w.showFrame(frame)
++					}
++				}
++				return
++			}
++		case 2, 3, 4:
++			w.moveDragArmed = false
++		}
++	}
++	if kind == 0 && w.cfg.PressAt != nil && w.cfg.WindowMode == platform.WindowCustomTitlebar && !w.maximized {
++		switch w.cfg.PressAt(x, y) {
++		case platform.PressMove:
++			w.suppressPointer = true
++			w.requestWindowAction("move")
++			return
++		case platform.PressMoveOnDrag:
++			w.moveDragArmed = true
++			w.moveDragX, w.moveDragY = x, y
++		}
++	}
++	if w.cfg.OnPointer == nil {
++		return
++	}
++	var k platform.PointerEventKind
++	switch kind {
++	case 0:
++		k = platform.PointerDown
++	case 2:
++		k = platform.PointerUp
++	case 3:
++		k = platform.PointerExit
++	case 4:
++		k = platform.PointerCancel
++	default:
++		k = platform.PointerMove
++	}
++	btn := gfx.PointerButton(button)
++	if btn > gfx.PointerButtonForward {
++		btn = gfx.PointerButtonNone
++	}
++	dev := gfx.PointerDevice(device)
++	if dev > gfx.PointerPen {
++		dev = gfx.PointerMouse
++	}
++	clickCount := 0
++	if k == platform.PointerDown || k == platform.PointerUp {
++		if k == platform.PointerDown {
++			clickCount = w.clicks.Press(time.Duration(time.Now().UnixNano()), uint8(btn), x, y)
++		} else {
++			clickCount = w.clicks.Current()
++		}
++	}
++	if k == platform.PointerMove && dev == gfx.PointerMouse {
++		btn = gfx.PointerButtonNone
++	}
++	if k == platform.PointerExit {
++		x, y, btn = 0, 0, gfx.PointerButtonNone
++	}
++	ev := platform.PointerEvent{
++		Kind:       k,
++		Button:     btn,
++		Modifiers:  mods,
++		X:          x,
++		Y:          y,
++		ScreenX:    screenX,
++		ScreenY:    screenY,
++		ClickCount: clickCount,
++		Device:     dev,
++		PointerID:  pointerID,
++	}
++	frame, err := w.cfg.OnPointer(ev)
++	if err != nil {
++		noteErr("OnPointer 返回错：%v", err)
++		return
++	}
++	if k == platform.PointerExit || k == platform.PointerCancel {
++		notePointerDelivered()
++	}
++	if envVar("VIVA_OHOS_PNG") != "" {
++		ohosLogf("pointer kind=%d (%.0f,%.0f) btn=%d dev=%d → 帧 rects=%d labels=%d update=%+v",
++			kind, x, y, int(btn), int(dev), len(frame.Rectangles), len(frame.TextLabels), frame.Update)
++	}
++	w.showFrame(frame)
++}
++
++// keyEvent normalizes a host key event and routes it through shortcuts, the
++// application key handler and (for text input) the platform text events.
++func (w *window) keyEvent(pressed bool, code int32, passedMods gfx.Modifiers, unicode int32, capsLock, numLock, scrollLock bool) {
++	info := mapOHOSKey(code)
++	if info.printable && unicode >= 0x21 && unicode <= 0x7e {
++		base := string(rune(unicode))
++		if info.base != "" && info.base != base && strings.EqualFold(info.base, base) {
++			// keep the key's base identity for chords; unicode may be shifted
++		}
++	}
++	if w.downKeys == nil {
++		w.downKeys = make(map[int32]bool)
++	}
++	repeat := false
++	if pressed {
++		if w.downKeys[code] {
++			repeat = true
++		}
++		w.downKeys[code] = true
++	} else {
++		delete(w.downKeys, code)
++	}
++
++	if bit := modifierBit(info.key); bit != 0 {
++		if pressed {
++			w.heldMods |= bit
++		} else {
++			w.heldMods &^= bit
++		}
++	}
++
++	mods := passedMods | w.heldMods
++	if info.key.IsModifier() {
++		// A modifier press carries its own bit; a release drops it unless the
++		// paired key on the other side still holds the same bit.
++		mods = w.heldMods
++		if pressed {
++			mods |= modifierBit(info.key)
++		}
++	}
++
++	ev := platform.KeyEvent{
++		Key:       info.key,
++		Modifiers: mods,
++		Repeat:    repeat,
++		Release:   !pressed,
++		Code:      uint32(0),
++	}
++	if code > 0 {
++		ev.Code = uint32(code)
++	}
++	noteKey(uint32(code), pressed, info.key, mods, repeat)
++	noteLockKeys(capsLock, numLock, scrollLock)
++
++	keysWanted := w.hasTextInput && w.textInput.Terminal && w.textInput.KeyReleases
++	if info.printable {
++		typed := info.base
++		if info.key != gfx.KeySpace {
++			if isASCIIDigit(info.base) {
++				if mods&gfx.ModifierShift != 0 {
++					typed = info.shifted
++				}
++			} else if len(info.base) == 1 && info.base[0] >= 'a' && info.base[0] <= 'z' {
++				upper := mods&gfx.ModifierShift != 0
++				if capsLock {
++					upper = !upper
++				}
++				if upper {
++					typed = info.shifted
++				}
++			} else if mods&gfx.ModifierShift != 0 {
++				typed = info.shifted
++			}
++		}
++		if keysWanted {
++			ev.Text = info.base
++			if mods&(gfx.ModifierControl|gfx.ModifierAlt|gfx.ModifierMeta) == 0 {
++				ev.Typed = typed
++			}
++		} else if mods&(gfx.ModifierControl|gfx.ModifierMeta) != 0 {
++			ev.Text = info.base
++		} else {
++			ev.Text = typed
++		}
++	}
++	if !ev.Release && w.cfg.OnShortcut != nil {
++		shortcut := ev
++		if shortcut.Key == gfx.KeySpace {
++			shortcut.Key = input.KeyUnknown
++			shortcut.Text = " "
++		}
++		// Offer every printable chord (with or without Ctrl/Meta) to the
++		// shortcut handler, matching the Linux/Windows adapters: motty binds
++		// some actions to Alt+Shift+letter or plain characters, and popup
++		// typeahead runs through the same path.
++		if platform.ShortcutCandidate(shortcut) {
++			frame, handled, err := w.cfg.OnShortcut(shortcut)
++			if err != nil {
++				noteErr("OnShortcut 返回错：%v", err)
++			} else if handled {
++				w.showFrame(frame)
++				return
++			} else if !frame.Update.Empty() || frame.TextLabels != nil {
++				w.showFrame(frame)
++			}
++		}
++	}
++
++	if w.cfg.OnKey == nil {
++		return
++	}
++	frame, err := w.cfg.OnKey(ev)
++	if err != nil {
++		noteErr("OnKey 返回错：%v", err)
++		return
++	}
++	w.showFrame(frame)
++}
++
++func (w *window) scrollEvent(x, y, dx, dy float32, mods gfx.Modifiers, precise bool, phase gfx.ScrollPhase) {
++	scale := w.size.Scale
++	if scale <= 0 {
++		scale = displayScale()
++	}
++	if scale > 0 && scale != 1 {
++		x, y, dx, dy = x/scale, y/scale, dx/scale, dy/scale
++	}
++	noteScroll(dx, dy)
++	if w.cfg.OnScroll == nil {
++		return
++	}
++	ev := platform.ScrollEvent{
++		Phase:     phase,
++		Modifiers: mods,
++		X:         x,
++		Y:         y,
++		DeltaX:    dx,
++		DeltaY:    dy,
++		Precise:   precise,
++	}
++	frame, err := w.cfg.OnScroll(ev)
++	if err != nil {
++		noteErr("OnScroll 返回错：%v", err)
++		return
++	}
++	w.showFrame(frame)
++}
+diff --git a/internal/platform/ohos/ohos.go b/internal/platform/ohos/ohos.go
+new file mode 100644
+index 0000000..9c23813
+--- /dev/null
++++ b/internal/platform/ohos/ohos.go
+@@ -0,0 +1,638 @@
++// Package ohos is the HarmonyOS platform backend of Viva.
++//
++// 状态：slice A2+ —— 单窗口后端，已实现 Vulkan/CPU 光栅呈现、OHOS 文本光栅、
++// 指针（鼠标/触摸/笔、按钮、双击计数、滚轮）、键盘（修饰键/重复/KeyReleases）、
++// 原生文本编辑框（ArkUI TextInput/TextArea 叠加层 + IME）、剪贴板（NDK pasteboard，
++// 读取需受限权限 READ_PASTEBOARD）、窗口尺寸变化与自定义标题栏动作（最小化/最大化/
++// 关闭/拖动）。
++//
++// 构建：Go 官方没有 GOOS=ohos，本包按
++//   GOOS=linux GOARCH=arm64 CGO_ENABLED=1 + OHOS clang + `-tags ohos`
++// 构建（配合 app/backend_ohos.go；linux 后端的文件用 `!ohos` 排除）。
++//
++// 宿主（NAPI 桥）通过 SetSurface 把 ArkTS 侧 XComponent 的 OHNativeWindow 交进来，
++// 并转发指针/键盘/滚轮/尺寸/文本编辑事件；Quit 结束应用；RunDesktop 被
++// app.RunApplication 调用。
++//
++// 仍缺：无障碍树、文件选择器、通知/声音、密钥存储/外观跟随等系统集成（见
++// app/system_ohos.go 的桩），以及多窗口。
++package ohos
++
++import (
++	"fmt"
++	"math"
++	"strconv"
++	"sync"
++	"time"
++
++	"github.com/vivaui/viva/gfx"
++	"github.com/vivaui/viva/internal/input"
++	"github.com/vivaui/viva/internal/platform"
++)
++
++type surfaceArgs struct {
++	window uintptr
++	width  int
++	height int
++}
++
++var (
++	surfaceCh = make(chan surfaceArgs, 1)
++
++	curMu  sync.Mutex
++	curApp *application
++
++	surfaceStateMu sync.Mutex
++	pendingW       int
++	pendingH       int
++)
++
++// SetSurface 由宿主（NAPI 桥 / vivaohosStart）调用：把 ArkTS 侧 XComponent 的
++// OHNativeWindow 交给 Viva。可在 RunDesktop 之前调用。
++func SetSurface(window uintptr, width, height int) {
++	select {
++	case surfaceCh <- surfaceArgs{window: window, width: width, height: height}:
++	default:
++	}
++}
++
++// Quit 由宿主（应用要退出）调用。
++func Quit() {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app != nil {
++		app.Quit()
++	}
++}
++
++// RunDesktop 运行应用的事件循环：等宿主把 surface 交进来 → 创建 Application →
++// 调 start（应用在其中开窗）→ 跑事件循环直到退出。
++func RunDesktop(start platform.ApplicationStart) error {
++	sa := <-surfaceCh // 等 surface（宿主在 vivaohosStart 里 SetSurface 后才会返回）
++	app := &application{
++		surface: sa,
++		events:  make(chan func(), 256),
++		quitCh:  make(chan struct{}),
++	}
++	curMu.Lock()
++	curApp = app
++	curMu.Unlock()
++	defer func() {
++		curMu.Lock()
++		curApp = nil
++		curMu.Unlock()
++	}()
++
++	if err := start(app); err != nil {
++		noteErr("start 失败：%v", err)
++		return err
++	}
++	surfaceStateMu.Lock()
++	rw, rh := pendingW, pendingH
++	pendingW, pendingH = 0, 0
++	surfaceStateMu.Unlock()
++	if rw > 0 && rh > 0 && (rw != sa.width || rh != sa.height) {
++		app.resize(0, rw, rh)
++	}
++	noteAppReady(true)
++	defer noteAppReady(false)
++	return app.run()
++}
++
++type application struct {
++	surface surfaceArgs
++	events  chan func()
++	quitCh  chan struct{}
++	quitOne sync.Once
++
++	mu              sync.Mutex
++	windows         map[int]*window
++	nextWindowID    int
++	primaryAssigned bool
++}
++
++func (a *application) windowByID(id int) *window {
++	a.mu.Lock()
++	w := a.windows[id]
++	a.mu.Unlock()
++	return w
++}
++
++func (a *application) post(fn func()) {
++	select {
++	case a.events <- fn:
++	default:
++		go func() { a.events <- fn }()
++	}
++}
++
++func (a *application) OpenWindow(cfg platform.Config) (platform.Window, error) {
++	a.mu.Lock()
++	id := 0
++	primary := !a.primaryAssigned
++	if primary {
++		a.primaryAssigned = true
++	} else {
++		a.nextWindowID++
++		id = a.nextWindowID
++	}
++	a.mu.Unlock()
++
++	scale := displayScale()
++	if scale <= 0 {
++		scale = 1
++	}
++	surfaceWindow := uintptr(0)
++	deviceW, deviceH := 0, 0
++	if primary {
++		surfaceWindow = a.surface.window
++		// The XComponent surface's real size is in device pixels; Viva works in
++		// logical pixels (ArkUI vp), so the window's logical size is surface/scale
++		// and the scene canvas is the device size at that scale.
++		if a.surface.width > 0 && a.surface.height > 0 {
++			deviceW, deviceH = a.surface.width, a.surface.height
++			cfg.Width = int(math.Round(float64(float32(deviceW) / scale)))
++			cfg.Height = int(math.Round(float64(float32(deviceH) / scale)))
++		}
++	} else {
++		deviceW = int(math.Round(float64(float32(cfg.Width) * scale)))
++		deviceH = int(math.Round(float64(float32(cfg.Height) * scale)))
++		if _, _, err := hostCall("createWindow", strconv.Itoa(id), cfg.Title,
++			strconv.Itoa(deviceW), strconv.Itoa(deviceH)); err != nil {
++			return nil, fmt.Errorf("ohos: 创建子窗口失败：%w", err)
++		}
++	}
++	w, err := newWindow(a, id, cfg, surfaceWindow, deviceW, deviceH, scale)
++	if err != nil {
++		return nil, err
++	}
++	a.mu.Lock()
++	if a.windows == nil {
++		a.windows = make(map[int]*window)
++	}
++	a.windows[id] = w
++	a.mu.Unlock()
++	// 必须在每个窗口创建时绑定 Waker：run() 启动后新建的子窗口不会再经过
++	// 启动时的绑定循环，否则异步数据到达后的 Invalidate() 不会唤醒重绘（首屏空白）。
++	if w.cfg.Waker != nil && w.cfg.OnRedraw != nil {
++		win := w
++		w.cfg.Waker.Bind(func() { a.post(win.redraw) })
++	}
++	// 先报尺寸（painter 的命中测试靠它），再画首帧（建 surface 时已经喂了首帧内容）。
++	w.reportSize()
++	if w.pres != nil {
++		w.showFrame(platform.Frame{})
++	}
++	return w, nil
++}
++
++func (a *application) SetDockBadge(string) {}
++func (a *application) SetProgress(float32) {}
++func (a *application) Quit()               { a.quitOne.Do(func() { close(a.quitCh) }) }
++func (a *application) Post(fn func())      { a.post(fn) }
++
++func (a *application) run() error {
++	a.mu.Lock()
++	wins := make([]*window, 0, len(a.windows))
++	for _, w := range a.windows {
++		wins = append(wins, w)
++	}
++	a.mu.Unlock()
++	for _, w := range wins {
++		if w.cfg.Waker != nil && w.cfg.OnRedraw != nil {
++			win := w
++			w.cfg.Waker.Bind(func() { a.post(win.redraw) })
++		}
++	}
++	for {
++		select {
++		case <-a.quitCh:
++			a.mu.Lock()
++			all := make([]*window, 0, len(a.windows))
++			for _, w := range a.windows {
++				all = append(all, w)
++			}
++			a.windows = nil
++			a.mu.Unlock()
++			for _, w := range all {
++				w.close()
++			}
++			// Go 侧退出后还要让 ArkTS 宿主结束 Ability/销毁窗口，否则会留下
++			// 一个没有 Go 事件循环响应的“僵尸”窗口。
++			requestWindowAction("close")
++			return nil
++		case fn := <-a.events:
++			fn()
++		}
++	}
++}
++
++// window 实现 platform.Window（slice A1：单窗口，无标题栏/最小化等 window 管理能力）。
++type window struct {
++	app           *application
++	id            int
++	surfaceWindow uintptr
++	cfg           platform.Config
++	size          platform.Size
++	deviceW       int
++	deviceH       int
++	pendingFrame  platform.Frame
++	hasPending    bool
++	pres  *vkCtx
++	paint *framePainter
++	vis      bool
++	seq      int
++	reported bool
++
++	clicks   input.ClickCounter
++	downKeys map[int32]bool
++	heldMods gfx.Modifiers
++
++	hasTextInput bool
++	textInput    platform.TextInput
++	textBg       uint32
++	maximized    bool
++
++	moveDragArmed   bool
++	moveDragX       float32
++	moveDragY       float32
++	suppressPointer bool
++}
++
++func newWindow(app *application, id int, cfg platform.Config, surfaceWindow uintptr, deviceW, deviceH int, scale float32) (*window, error) {
++	if scale <= 0 {
++		scale = 1
++	}
++	w := &window{
++		app:           app,
++		id:            id,
++		surfaceWindow: surfaceWindow,
++		cfg:           cfg,
++		deviceW:       deviceW,
++		deviceH:       deviceH,
++		size:          platform.Size{Width: float32(cfg.Width), Height: float32(cfg.Height), Scale: scale},
++		clicks:        input.ClickCounter{Interval: 500 * time.Millisecond, Distance: 12},
++		downKeys:      make(map[int32]bool),
++	}
++	if cfg.TextInput != nil {
++		w.textInput = *cfg.TextInput
++		w.hasTextInput = true
++	}
++	if cfg.Accessibility != nil {
++		w.setAccessibility(cfg.Accessibility)
++	} else if cfg.OnAccessibility != nil {
++		w.setAccessibility(nil)
++	}
++	if cfg.Actions != nil {
++		// Fill the window-control actions the application's custom titlebar
++		// buttons call. They run on the event loop thread.
++		cfg.Actions.Minimize = func() { w.requestWindowAction("minimize") }
++		cfg.Actions.ToggleMaximize = func() {
++			if w.id == 0 {
++				if w.maximized {
++					w.requestWindowAction("recover")
++				} else {
++					w.requestWindowAction("maximize")
++				}
++				return
++			}
++			w.requestWindowAction("maximize")
++		}
++		cfg.Actions.RequestClose = func() { w.requestClose() }
++		cfg.Actions.Maximized = func() bool { return w.maximized }
++	}
++	if surfaceWindow != 0 && deviceW > 0 && deviceH > 0 {
++		pres, err := newPresenter(surfaceWindow, int32(deviceW), int32(deviceH))
++		if err != nil {
++			return nil, fmt.Errorf("ohos: 创建 Vulkan 呈现器失败：%w", err)
++		}
++		w.pres = pres
++		paint, err := newFramePainter(deviceW, deviceH, scale, platform.Frame{Rectangles: cfg.Rectangles, TextLabels: cfg.TextLabels}, cfg.ClearColor)
++		if err != nil {
++			pres.close()
++			return nil, fmt.Errorf("ohos: 创建场景失败：%w", err)
++		}
++		w.paint = paint
++	}
++	// 告诉 Viva 运行时：这个窗口按 60Hz 刷新节奏走（与真机测到的帧间隔一致）。
++	if cfg.SetFrameInterval != nil {
++		cfg.SetFrameInterval(16 * time.Millisecond)
++	}
++	return w, nil
++}
++
++// reportSize 把窗口尺寸交给应用（platform.Config.OnResize → painter.resize）。
++// 必须调用：painter 的命中测试和布局都读这里记下的尺寸，不报的话指针事件全被当作「窗口外」。
++func (w *window) reportSize() {
++	if w.cfg.OnResize == nil {
++		noteErr("cfg.OnResize 为空")
++		return
++	}
++	if w.reported {
++		return
++	}
++	w.reported = true
++	frame, err := w.cfg.OnResize(platform.Size{Width: float32(w.cfg.Width), Height: float32(w.cfg.Height), Scale: w.size.Scale})
++	if err != nil {
++		ohosLogf("OnResize 失败：%v", err)
++		noteErr("OnResize 失败：%v", err)
++		return
++	}
++	w.showFrame(frame)
++}
++
++// updateTextBg samples the painted field background so the native editor
++// overlay covers the canvas-drawn text instead of leaving it visible as a
++// ghost under selection and composition.
++func (w *window) updateTextBg(pix []byte) {
++	if !w.hasTextInput || w.textInput.OnEvent == nil || w.textInput.Terminal {
++		w.textBg = 0
++		return
++	}
++	scale := w.size.Scale
++	if scale <= 0 {
++		scale = displayScale()
++	}
++	ti := w.textInput
++	x := int((ti.X + ti.Width - 6) * scale)
++	y := int((ti.Y + ti.Height/2) * scale)
++	if w.paint == nil || w.paint.w <= 0 || w.paint.h <= 0 {
++		return
++	}
++	if x < 0 {
++		x = 0
++	}
++	if y < 0 {
++		y = 0
++	}
++	if x >= w.paint.w {
++		x = w.paint.w - 1
++	}
++	if y >= w.paint.h {
++		y = w.paint.h - 1
++	}
++	idx := (y*w.paint.w + x) * 4
++	if idx+3 < len(pix) {
++		w.textBg = 0xFF000000 | uint32(pix[idx])<<16 | uint32(pix[idx+1])<<8 | uint32(pix[idx+2])
++	}
++}
++
++func (w *window) showFrame(frame platform.Frame) {
++	if w.pres == nil {
++		if !frame.Update.Empty() || frame.TextLabels != nil {
++			w.pendingFrame = frame
++			w.hasPending = true
++		}
++		return
++	}
++	if frame.TextInput.Changed {
++		if frame.TextInput.Input == nil {
++			w.hasTextInput = false
++			w.textInput = platform.TextInput{}
++		} else {
++			w.textInput = *frame.TextInput.Input
++			w.hasTextInput = true
++		}
++	}
++	if frame.Accessibility != nil {
++		w.setAccessibility(frame.Accessibility)
++	}
++
++	w.seq++
++	pix, changed, err := w.paint.apply(frame)
++	if err != nil {
++		ohosLogf("帧#%d 合入失败：%v", w.seq, err)
++		noteErr("合入失败：%v", err)
++		return
++	}
++	if changed {
++		w.updateTextBg(pix)
++	}
++	w.publishTextInput()
++	if !changed {
++		// 这一帧没有画面变化（增量帧里 Update 为空、文字也没变），不要呈现：
++		// 呈现一张「空帧」会把整屏清成背景色（黑）。
++		if w.cfg.FramePresented != nil {
++			w.cfg.FramePresented()
++		}
++		return
++	}
++	if envVar("VIVA_OHOS_PNG") != "" {
++		ohosLogf("帧#%d：rects=%d labels=%d 首矩形=%+v", w.seq, len(frame.Rectangles), len(frame.TextLabels), firstRect(frame.Rectangles))
++	}
++	dumpFrame(pix, w.paint.w, w.paint.h)
++	if err := w.pres.present(pix); err != nil {
++		ohosLogf("present 失败：%v", err)
++		noteErr("present 失败：%v", err)
++		return
++	}
++	noteFramePresented()
++	if w.cfg.FramePresented != nil {
++		w.cfg.FramePresented()
++	}
++}
++
++func (w *window) redraw() {
++	if w.cfg.OnRedraw == nil {
++		return
++	}
++	frame, err := w.cfg.OnRedraw()
++	if err != nil {
++		return
++	}
++	w.showFrame(frame)
++}
++
++// resize rebuilds the presenter and scene for a new surface size (device px),
++// asks the application to lay out again in logical pixels, and presents.
++func (w *window) resize(width, height int) {
++	if width <= 0 || height <= 0 || w.pres == nil {
++		return
++	}
++	scale := w.size.Scale
++	if scale <= 0 {
++		scale = displayScale()
++	}
++	lw := float32(width) / scale
++	lh := float32(height) / scale
++	if w.deviceW == width && w.deviceH == height {
++		return
++	}
++	oldW, oldH := w.deviceW, w.deviceH
++	w.deviceW, w.deviceH = width, height
++	w.size = platform.Size{Width: lw, Height: lh, Scale: scale}
++	w.cfg.Width = int(math.Round(float64(lw)))
++	w.cfg.Height = int(math.Round(float64(lh)))
++	ohosLogf("surface 尺寸变化 %dx%d → %dx%d (logical %.0fx%.0f scale %.2f)", oldW, oldH, width, height, lw, lh, scale)
++
++	w.pres.close()
++	pres, err := newPresenter(w.surfaceWindow, int32(width), int32(height))
++	if err != nil {
++		w.pres = nil
++		noteErr("resize 创建呈现器失败：%v", err)
++		return
++	}
++	w.pres = pres
++
++	var frame platform.Frame
++	if w.cfg.OnResize != nil {
++		frame, err = w.cfg.OnResize(w.size)
++		if err != nil {
++			noteErr("OnResize 失败：%v", err)
++		}
++	}
++	paint, err := newFramePainter(width, height, scale, frame, w.cfg.ClearColor)
++	if err != nil {
++		noteErr("resize 创建场景失败：%v", err)
++		return
++	}
++	w.paint = paint
++	w.reported = true
++	w.showFrame(platform.Frame{})
++}
++
++// attachSurface binds a late-created window surface (ArkTS subwindow) and
++// presents the initial frame that was buffered while the surface was absent.
++func (a *application) attachSurface(id int, window uintptr, width, height int) {
++	if window == 0 || width <= 0 || height <= 0 {
++		return
++	}
++	w := a.windowByID(id)
++	if w == nil || w.pres != nil {
++		return
++	}
++	scale := w.size.Scale
++	if scale <= 0 {
++		scale = displayScale()
++	}
++	lw := float32(width) / scale
++	lh := float32(height) / scale
++	w.surfaceWindow = window
++	w.deviceW, w.deviceH = width, height
++	w.size = platform.Size{Width: lw, Height: lh, Scale: scale}
++	var frame platform.Frame
++	if w.hasPending {
++		frame = w.pendingFrame
++	}
++	if w.cfg.OnResize != nil && (int(math.Round(float64(lw))) != w.cfg.Width || int(math.Round(float64(lh))) != w.cfg.Height) {
++		w.cfg.Width = int(math.Round(float64(lw)))
++		w.cfg.Height = int(math.Round(float64(lh)))
++		if f, err := w.cfg.OnResize(w.size); err == nil {
++			frame = f
++			w.hasPending = true
++			w.pendingFrame = f
++		}
++	}
++	pres, err := newPresenter(window, int32(width), int32(height))
++	if err != nil {
++		noteErr("子窗口创建呈现器失败：%v", err)
++		return
++	}
++	paint, err := newFramePainter(width, height, scale, frame, w.cfg.ClearColor)
++	if err != nil {
++		pres.close()
++		noteErr("子窗口创建场景失败：%v", err)
++		return
++	}
++	w.pres = pres
++	w.paint = paint
++	w.reported = true
++	w.showFrame(platform.Frame{})
++}
++
++// WindowClosed is called when an ArkTS subwindow's surface is destroyed (the
++// user closed it or the page went away).
++func WindowClosed(id int) {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		return
++	}
++	app.post(func() {
++		app.mu.Lock()
++		w := app.windows[id]
++		if w != nil {
++			delete(app.windows, id)
++		}
++		remaining := len(app.windows)
++		app.mu.Unlock()
++		if w != nil {
++			w.close()
++		}
++		if remaining == 0 {
++			app.Quit()
++		}
++	})
++}
++
++// WindowSurface is called by the NAPI bridge when an ArkTS subwindow's
++// XComponent surface is ready.
++func WindowSurface(id int, window uintptr, width, height int) {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		return
++	}
++	app.post(func() { app.attachSurface(id, window, width, height) })
++}
++
++func (w *window) close() {
++	if w.cfg.Waker != nil {
++		w.cfg.Waker.Unbind()
++	}
++	if w.pres != nil {
++		w.pres.close()
++		w.pres = nil
++	}
++	if w.cfg.OnClosed != nil {
++		w.cfg.OnClosed()
++	}
++}
++
++func (w *window) closeAsync() {
++	w.app.post(func() {
++		w.app.mu.Lock()
++		_, present := w.app.windows[w.id]
++		if present {
++			delete(w.app.windows, w.id)
++		}
++		remaining := len(w.app.windows)
++		w.app.mu.Unlock()
++		if !present {
++			return
++		}
++		w.close()
++		if w.id != 0 {
++			requestWindowAction("cmd:closeWindow\t" + strconv.Itoa(w.id))
++		}
++		if remaining == 0 {
++			w.app.Quit()
++		}
++	})
++}
++
++func (w *window) Close() { w.closeAsync() }
++func (w *window) Hide() {
++	w.vis = false
++	if w.id == 0 {
++		// 主窗口收起到托盘：最小化主窗口，进程与表面保留。
++		w.requestWindowAction("hide")
++	}
++}
++func (w *window) Show() {
++	w.vis = true
++	if w.id == 0 {
++		// 从托盘/最小化恢复主窗口。
++		w.requestWindowAction("show")
++		return
++	}
++	// 子窗口最小化后会被 ArkUI 隐藏，且系统任务栏没有入口可还原，
++	// Show() 需要让宿主 showWindow() 才能重新显示。
++	w.requestWindowAction("show")
++}
++func (w *window) Frame() (gfx.Rect, bool) {
++	return gfx.Rect{Width: w.size.Width, Height: w.size.Height}, true
++}
+diff --git a/internal/platform/ohos/paint.go b/internal/platform/ohos/paint.go
+new file mode 100644
+index 0000000..ac8b754
+--- /dev/null
++++ b/internal/platform/ohos/paint.go
+@@ -0,0 +1,66 @@
++package ohos
++
++import (
++	"github.com/vivaui/viva/internal/platform"
++	"github.com/vivaui/viva/internal/scene"
++	"github.com/vivaui/viva/internal/softscene"
++)
++
++// framePainter 把 Viva 交给平台的「增量帧」（platform.Frame）累进一份 CPU 场景，
++// 再光栅成像素交给 Vulkan 上传。
++//
++// 之前自己拿 frame.Rectangles 直接画是错的：应用交给平台的帧是增量的
++// （frame.Update 指定矩形列表里变了哪一段；TextLabels 为 nil 表示文字没变；
++// Update 为空且 TextLabels 为 nil 表示这一帧什么都没变）。直接重画会把
++// 「没变」的帧当成「空场景」，于是整屏被清成黑色。
++//
++// 这里改用 Viva 自带的 internal/softscene.Scene（linux 的 CPU 窗口后端也在用）：
++//   - Apply(frame) 负责合并增量、维护文字槽位和损坏区域；
++//   - Paint() 只重画损坏区域，返回非空表示画面真的变了；
++//   - 之后我们把 scene.Canvas（BGRA 预乘）换成 RGBA 交给 Vulkan。
++type framePainter struct {
++	w, h  int
++	tr    ohosTextRasterizer
++	scene *softscene.Scene
++	out   []byte // RGBA，w*h*4
++}
++
++// newFramePainter 用窗口的首帧内容（platform.Config 里的 Rectangles/TextLabels）建场景。
++func newFramePainter(w, h int, scale float32, first platform.Frame, clear platform.Color) (*framePainter, error) {
++	if scale <= 0 {
++		scale = 1
++	}
++	p := &framePainter{w: w, h: h, out: make([]byte, w*h*4)}
++	sc, err := softscene.New(&p.tr, w, h, scale, sceneColor(clear), first.Rectangles, first.TextLabels)
++	if err != nil {
++		return nil, err
++	}
++	p.scene = sc
++	return p, nil
++}
++
++// apply 把一帧增量合进场景并重画损坏区域。
++// 返回 (RGBA 像素, 是否有画面变化, 错误)：changed 为 false 时不要呈现（否则会清屏）。
++func (p *framePainter) apply(frame platform.Frame) ([]byte, bool, error) {
++	if _, err := p.scene.Apply(frame); err != nil {
++		return nil, false, err
++	}
++	if !p.scene.Pending() {
++		return nil, false, nil
++	}
++	if len(p.scene.Paint()) == 0 {
++		return nil, false, nil
++	}
++	// scene.Canvas 是 B8G8R8A8 预乘；surface 只给 R8G8B8A8 系，逐行换序。
++	src := p.scene.Canvas
++	for y := 0; y < p.h; y++ {
++		from := y * src.Stride
++		to := y * p.w * 4
++		swizzleBGRAtoRGBA(p.out[to:to+p.w*4], src.Pix[from:from+p.w*4])
++	}
++	return p.out, true, nil
++}
++
++func sceneColor(c platform.Color) scene.Color {
++	return scene.Color{Red: float32(c.Red), Green: float32(c.Green), Blue: float32(c.Blue), Alpha: float32(c.Alpha)}
++}
+diff --git a/internal/platform/ohos/scale.go b/internal/platform/ohos/scale.go
+new file mode 100644
+index 0000000..92cf4bf
+--- /dev/null
++++ b/internal/platform/ohos/scale.go
+@@ -0,0 +1,26 @@
++package ohos
++
++import (
++	"math"
++	"sync/atomic"
++)
++
++// displayScale is the device pixels per logical pixel (ArkUI vp2px(1)).
++var displayScaleBits atomic.Uint64
++
++func init() { displayScaleBits.Store(math.Float64bits(1)) }
++
++// SetDisplayScale is called by the ArkTS host with the display density.
++func SetDisplayScale(scale float64) {
++	if scale > 0 {
++		displayScaleBits.Store(math.Float64bits(scale))
++	}
++}
++
++func displayScale() float32 {
++	f := math.Float64frombits(displayScaleBits.Load())
++	if f <= 0 {
++		return 1
++	}
++	return float32(f)
++}
+diff --git a/internal/platform/ohos/status.go b/internal/platform/ohos/status.go
+new file mode 100644
+index 0000000..c0f56b9
+--- /dev/null
++++ b/internal/platform/ohos/status.go
+@@ -0,0 +1,271 @@
++package ohos
++
++import (
++	"fmt"
++	"hash/fnv"
++	"strings"
++	"sync"
++	"unicode/utf8"
++
++	"github.com/vivaui/viva/gfx"
++	"github.com/vivaui/viva/internal/platform"
++)
++
++// harmony status bar (2in1) integration: the ArkTS host owns the
++// statusBarManager surface; Go turns the application's status item, menu and
++// callbacks into host calls and receives click events through the bridge.
++
++type statusItem struct {
++	app     *application
++	cfg     platform.StatusItemConfig
++	wire    string
++	removed bool
++
++	mu       sync.Mutex
++	handlers map[string]func()
++}
++
++var (
++	activeStatusMu sync.Mutex
++	activeStatus   *statusItem
++)
++
++func sanitizeStatusTitle(value string) string {
++	var b strings.Builder
++	count := 0
++	for _, r := range value {
++		if r < 0x20 || r == 0x7f || r == '\x1f' {
++			r = ' '
++		}
++		b.WriteRune(r)
++		count++
++		if count >= 120 {
++			break
++		}
++	}
++	return strings.TrimSpace(b.String())
++}
++
++func statusTooltipText(value string) string {
++	value = sanitizeStatusTitle(value)
++	if value == "" {
++		return "Motty"
++	}
++	runes := []rune(value)
++	if len(runes) > 128 {
++		runes = runes[:128]
++	}
++	out := string(runes)
++	for !utf8.ValidString(out) && len(out) > 0 {
++		out = out[:len(out)-1]
++	}
++	return out
++}
++
++func boolBit(v bool) string {
++	if v {
++		return "1"
++	}
++	return "0"
++}
++
++// statusMenuCode derives a stable menu code from the entry's path and id, so a
++// rebuild keeps the code of entries that still exist: the system caches the
++// last published menu and clicks report the code it was built with.
++func statusMenuCode(key string) string {
++	h := fnv.New32a()
++	h.Write([]byte(key))
++	return fmt.Sprintf("m%08x", h.Sum32())
++}
++
++func statusMenuKey(prefix, id, title string) string {
++	name := id
++	if name == "" {
++		name = "title:" + title
++	}
++	if prefix == "" {
++		return name
++	}
++	return prefix + "\x00" + name
++}
++
++// buildMenuWire serializes the application's menu into two-level lines for the
++// ArkTS side: "depth\x1fcode\x1fchecked\x1ftitle". Deeper submenus are flattened
++// into their nearest submenu with a joined title, since the status bar menu only
++// has two levels (20 top-level entries and 20 subentries per entry).
++func (item *statusItem) buildMenuWire() (string, map[string]func()) {
++	handlers := map[string]func(){}
++	if item.cfg.Menu == nil {
++		return "", handlers
++	}
++	var lines []string
++	topCount := 0
++	for _, top := range item.cfg.Menu() {
++		if top.Separator {
++			continue
++		}
++		// 状态栏系统会固定追加一个“退出”，应用自己的退出项再显示会重复。
++		if top.ID == "quit" {
++			continue
++		}
++		if topCount >= 20 {
++			break
++		}
++		title := sanitizeStatusTitle(top.Title)
++		if title == "" {
++			continue
++		}
++		subLines := make([]string, 0, 4)
++		subCount := 0
++		topKey := statusMenuKey("", top.ID, title)
++		var collect func(prefix, parentKey string, list []platform.MenuItem)
++		collect = func(prefix, parentKey string, list []platform.MenuItem) {
++			for _, child := range list {
++				if child.Separator || subCount >= 20 {
++					continue
++				}
++				childTitle := sanitizeStatusTitle(child.Title)
++				if childTitle == "" {
++					continue
++				}
++				if prefix != "" {
++					childTitle = prefix + " / " + childTitle
++				}
++				if len(child.Submenu) > 0 {
++					collect(childTitle, parentKey+"/"+statusMenuKey("", child.ID, child.Title), child.Submenu)
++					continue
++				}
++				code := statusMenuCode(statusMenuKey(parentKey, child.ID, child.Title))
++				if child.OnSelect != nil && !child.Disabled {
++					handlers[code] = child.OnSelect
++				}
++				subLines = append(subLines, "1\x1f"+code+"\x1f"+boolBit(child.Checked)+"\x1f"+childTitle)
++				subCount++
++			}
++		}
++		if len(top.Submenu) > 0 {
++			collect("", topKey, top.Submenu)
++		}
++		topCode := statusMenuCode(topKey)
++		if len(subLines) > 0 {
++			lines = append(lines, "0\x1f"+topCode+"\x1f"+boolBit(top.Checked)+"\x1f"+title)
++			lines = append(lines, subLines...)
++		} else {
++			if top.OnSelect != nil && !top.Disabled {
++				handlers[topCode] = top.OnSelect
++			}
++			lines = append(lines, "0\x1f"+topCode+"\x1f"+boolBit(top.Checked)+"\x1f"+title)
++		}
++		topCount++
++	}
++	return strings.Join(lines, "\n"), handlers
++}
++
++func (a *application) AddStatusItem(cfg platform.StatusItemConfig) (platform.StatusItem, error) {
++	item := &statusItem{app: a, cfg: cfg}
++	wire, handlers := item.buildMenuWire()
++	item.wire = wire
++	item.handlers = handlers
++	status, _, err := hostCall("statusBarAdd", statusTooltipText(cfg.Tooltip), wire)
++	if err != nil || status != 0 {
++		return nil, platform.ErrStatusAreaUnavailable
++	}
++	activeStatusMu.Lock()
++	activeStatus = item
++	activeStatusMu.Unlock()
++	ohosLogf("状态栏图标已添加")
++	return item, nil
++}
++
++func (item *statusItem) isRemoved() bool {
++	item.mu.Lock()
++	defer item.mu.Unlock()
++	return item.removed
++}
++
++func (item *statusItem) SetIcon(platform.StatusIcon) error { return nil }
++
++func (item *statusItem) SetTooltip(tooltip string) {
++	if item == nil || item.isRemoved() {
++		return
++	}
++	hostCall("statusBarTooltip", statusTooltipText(tooltip))
++	item.RefreshMenu()
++}
++
++func (item *statusItem) SetHover(func(platform.StatusHover)) bool { return false }
++
++func (item *statusItem) RefreshMenu() {
++	if item == nil || item.isRemoved() {
++		return
++	}
++	wire, handlers := item.buildMenuWire()
++	item.mu.Lock()
++	changed := wire != item.wire
++	if changed {
++		item.wire = wire
++		item.handlers = handlers
++	}
++	item.mu.Unlock()
++	if !changed {
++		return
++	}
++	hostCall("statusBarMenu", wire)
++}
++
++func (item *statusItem) Remove() {
++	if item == nil {
++		return
++	}
++	item.mu.Lock()
++	if item.removed {
++		item.mu.Unlock()
++		return
++	}
++	item.removed = true
++	item.mu.Unlock()
++	activeStatusMu.Lock()
++	if activeStatus == item {
++		activeStatus = nil
++	}
++	activeStatusMu.Unlock()
++	hostCall("statusBarRemove")
++}
++
++// StatusBarClick is called by the host when the status bar icon is clicked.
++func StatusBarClick() {
++	activeStatusMu.Lock()
++	item := activeStatus
++	activeStatusMu.Unlock()
++	if item == nil || item.app == nil {
++		return
++	}
++	item.app.post(func() {
++		if item.isRemoved() || item.cfg.OnClick == nil {
++			return
++		}
++		item.cfg.OnClick(platform.StatusClick{Button: gfx.PointerButtonPrimary})
++	})
++}
++
++// StatusBarMenu is called by the host when a status bar menu entry is chosen.
++func StatusBarMenu(code string) {
++	activeStatusMu.Lock()
++	item := activeStatus
++	activeStatusMu.Unlock()
++	if item == nil || item.app == nil {
++		return
++	}
++	item.app.post(func() {
++		item.mu.Lock()
++		removed := item.removed
++		var fn func()
++		if !removed && item.handlers != nil {
++			fn = item.handlers[code]
++		}
++		item.mu.Unlock()
++		if !removed && fn != nil {
++			fn()
++		}
++	})
++}
+diff --git a/internal/platform/ohos/swizzle.go b/internal/platform/ohos/swizzle.go
+new file mode 100644
+index 0000000..17554ee
+--- /dev/null
++++ b/internal/platform/ohos/swizzle.go
+@@ -0,0 +1,49 @@
++// viva-ohos spike M8 · BGRA→RGBA 换序（NEON）
++//
++// Viva 的 raster.Canvas 是 B8G8R8A8 预乘（和 Vulkan B8G8R8A8 一致，见 internal/raster/canvas.go），
++// 但本机 surface 只给 R8G8B8A8 系格式，所以要逐像素换 B/R 两个字节。
++// Go 里按 uint32 循环 2.7M 像素 ≈ 3ms；用 NEON 的 vqtbl1q_u8 一次 8 像素，几十微秒级。
++package ohos
++
++/*
++#include <stdint.h>
++#include <stddef.h>
++#include <arm_neon.h>
++
++// 把 B,G,R,A 序的像素流换成 R,G,B,A：每 4 字节里交换第 0 与第 2 字节。
++// 用 vqtbl1q_u8 查表一次处理 16 字节（4 像素），两路合起来 8 像素一轮。
++static inline void viva_swizzle_bgra_to_rgba(uint8_t *d, const uint8_t *s, size_t pixels) {
++    static const uint8_t tbl[16] = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
++    uint8x16_t t = vld1q_u8(tbl);
++    size_t i = 0;
++    for (; i + 8 <= pixels; i += 8, s += 32, d += 32) {
++        uint8x16_t a = vld1q_u8(s);
++        uint8x16_t b = vld1q_u8(s + 16);
++        vst1q_u8(d, vqtbl1q_u8(a, t));
++        vst1q_u8(d + 16, vqtbl1q_u8(b, t));
++    }
++    for (; i < pixels; i++, s += 4, d += 4) {
++        uint8_t b0 = s[0], g = s[1], r = s[2], a = s[3];
++        d[0] = r;
++        d[1] = g;
++        d[2] = b0;
++        d[3] = a;
++    }
++}
++*/
++import "C"
++
++import "unsafe"
++
++// swizzleBGRAtoRGBA 把 src（B8G8R8A8）换成 dst（R8G8B8A8）。两段等长，像素数 = len(src)/4。
++func swizzleBGRAtoRGBA(dst, src []byte) {
++	n := len(src) / 4
++	if n == 0 || len(dst) < len(src) {
++		return
++	}
++	C.viva_swizzle_bgra_to_rgba(
++		(*C.uint8_t)(unsafe.Pointer(&dst[0])),
++		(*C.uint8_t)(unsafe.Pointer(&src[0])),
++		C.size_t(n),
++	)
++}
+diff --git a/internal/platform/ohos/text.go b/internal/platform/ohos/text.go
+new file mode 100644
+index 0000000..34d088c
+--- /dev/null
++++ b/internal/platform/ohos/text.go
+@@ -0,0 +1,681 @@
++// OHOS 文本光栅器（libnative_drawing，cgo）
++//
++// Viva 的文本光栅是「平台提供」的（internal/softscene.Rasterizer：测量 + 把一行字
++// 画成 BGRA 预乘位图）。鸿蒙这边用系统自带的 libnative_drawing（Skia 之上）：
++//   - OH_Drawing_FontMeasureText → 布局测量（gfx.TextEngine）
++//   - OH_Drawing_FontMgrMatchFamilyStyle → 按 FontFace / MonoFace 选字体族
++//   - OH_Drawing_TextBlobCreateFromText + OH_Drawing_CanvasDrawTextBlob → 画进位图
++//
++// 简化之处：粗体用 fake bold 近似（weight>=600）；单行水平排版（不做 BiDi/字距
++// 微调）；LCD 子像素 AA 关闭（灰度 AA）；位图按「值+字号+粗细+族+颜色+尺寸」缓存。
++package ohos
++
++/*
++#cgo LDFLAGS: -lnative_drawing
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <native_drawing/drawing_bitmap.h>
++#include <native_drawing/drawing_brush.h>
++#include <native_drawing/drawing_canvas.h>
++#include <native_drawing/drawing_font.h>
++#include <native_drawing/drawing_font_mgr.h>
++#include <native_drawing/drawing_text_blob.h>
++#include <native_drawing/drawing_text_declaration.h>
++#include <native_drawing/drawing_text_typography.h>
++#include <native_drawing/drawing_types.h>
++
++static OH_Drawing_FontMgr *viva_txt_font_mgr(void) {
++    static OH_Drawing_FontMgr *mgr = NULL;
++    if (mgr == NULL) {
++        mgr = OH_Drawing_FontMgrCreate();
++    }
++    return mgr;
++}
++
++// 按族名匹配一个 typeface（调用方缓存并负责销毁）。空族名返回 NULL（系统默认）。
++static OH_Drawing_Typeface *viva_match_typeface(const char *family, int bold) {
++    if (family == NULL || *family == '\0') {
++        return NULL;
++    }
++    OH_Drawing_FontMgr *mgr = viva_txt_font_mgr();
++    if (mgr == NULL) {
++        return NULL;
++    }
++    OH_Drawing_FontStyleStruct st;
++    memset(&st, 0, sizeof(st));
++    st.weight = bold ? FONT_WEIGHT_700 : FONT_WEIGHT_400;
++    st.width = FONT_WIDTH_NORMAL;
++    st.slant = FONT_STYLE_NORMAL;
++    return OH_Drawing_FontMgrMatchFamilyStyle(mgr, family, st);
++}
++
++static OH_Drawing_Font *viva_font_new_tf(float px, int bold, OH_Drawing_Typeface *tf) {
++    OH_Drawing_Font *f = OH_Drawing_FontCreate();
++    if (f == NULL) {
++        return NULL;
++    }
++    OH_Drawing_FontSetTextSize(f, px);
++    if (tf != NULL) {
++        OH_Drawing_FontSetTypeface(f, tf);
++    }
++    if (bold) {
++        OH_Drawing_FontSetFakeBoldText(f, true);
++    }
++    return f;
++}
++
++// 一行文本的宽度（px）。失败返回 0（调用方回退到 Viva 的参考测量）。
++static float viva_text_width_tf(const char *text, float px, int bold, OH_Drawing_Typeface *tf) {
++    if (text == NULL || *text == '\0' || px <= 0) {
++        return 0;
++    }
++    OH_Drawing_Font *f = viva_font_new_tf(px, bold, tf);
++    if (f == NULL) {
++        return 0;
++    }
++    float width = 0;
++    OH_Drawing_FontMeasureText(f, text, strlen(text), TEXT_ENCODING_UTF8, NULL, &width);
++    OH_Drawing_FontDestroy(f);
++    return width;
++}
++
++// 字体度量：ascent/descent/leading（正数，像素）。
++static int viva_font_metrics_tf(OH_Drawing_Typeface *tf, float px, int bold,
++                                float *ascent, float *descent, float *leading) {
++    OH_Drawing_Font *f = viva_font_new_tf(px, bold, tf);
++    if (f == NULL) {
++        return 0;
++    }
++    OH_Drawing_Font_Metrics m;
++    memset(&m, 0, sizeof(m));
++    OH_Drawing_FontGetMetrics(f, &m);
++    if (ascent != NULL) {
++        *ascent = m.ascent < 0 ? -m.ascent : m.ascent;
++    }
++    if (descent != NULL) {
++        *descent = m.descent < 0 ? -m.descent : m.descent;
++    }
++    if (leading != NULL) {
++        *leading = m.leading < 0 ? 0 : m.leading;
++    }
++    OH_Drawing_FontDestroy(f);
++    return 1;
++}
++
++// 把一行文本画进 w*h 的 BGRA 预乘位图（颜色 argb = 0xAARRGGBB）。
++// skip 是要跳过的左侧像素列（宽行分块，softscene 的 textWindow 语义）。
++static int viva_text_rasterize_tf(const char *text, float px, int bold, OH_Drawing_Typeface *tf,
++                                  uint32_t argb, float baseline, int skip, int w, int h, uint8_t *out) {
++    if (text == NULL || *text == '\0' || w <= 0 || h <= 0 || out == NULL) {
++        return 0;
++    }
++    OH_Drawing_Font *f = viva_font_new_tf(px, bold, tf);
++    if (f == NULL) {
++        return 0;
++    }
++
++    OH_Drawing_Bitmap *bm = OH_Drawing_BitmapCreate();
++    if (bm == NULL) {
++        OH_Drawing_FontDestroy(f);
++        return 0;
++    }
++    OH_Drawing_BitmapFormat fmt;
++    fmt.colorFormat = COLOR_FORMAT_BGRA_8888;
++    fmt.alphaFormat = ALPHA_FORMAT_PREMUL;
++    OH_Drawing_BitmapBuild(bm, (uint32_t)w, (uint32_t)h, &fmt);
++
++    OH_Drawing_Canvas *cv = OH_Drawing_CanvasCreate();
++    OH_Drawing_CanvasBind(cv, bm);
++    OH_Drawing_CanvasClear(cv, 0);
++
++    OH_Drawing_Brush *brush = OH_Drawing_BrushCreate();
++    OH_Drawing_BrushSetColor(brush, argb);
++    OH_Drawing_CanvasAttachBrush(cv, brush);
++
++    OH_Drawing_TextBlob *blob = OH_Drawing_TextBlobCreateFromText(text, strlen(text), f, TEXT_ENCODING_UTF8);
++    if (blob != NULL) {
++        OH_Drawing_CanvasDrawTextBlob(cv, blob, (float)(-skip), baseline);
++        OH_Drawing_TextBlobDestroy(blob);
++    }
++
++    OH_Drawing_CanvasDetachBrush(cv);
++    OH_Drawing_BrushDestroy(brush);
++
++    void *pix = OH_Drawing_BitmapGetPixels(bm);
++    int ok = 0;
++    if (pix != NULL) {
++        memcpy(out, pix, (size_t)w * (size_t)h * 4);
++        ok = 1;
++    }
++
++    OH_Drawing_CanvasDestroy(cv);
++    OH_Drawing_BitmapDestroy(bm);
++    OH_Drawing_FontDestroy(f);
++    return ok;
++}
++
++// 判断 typeface 是否包含文本首字符的字形（缺字时 FontTextToGlyphs 给出 glyph 0）。
++static int viva_typeface_has_glyph(OH_Drawing_Typeface *tf, const char *utf8) {
++    if (tf == NULL || utf8 == NULL || *utf8 == '\0') {
++        return 0;
++    }
++    OH_Drawing_Font *f = viva_font_new_tf(16.0f, 0, tf);
++    if (f == NULL) {
++        return 0;
++    }
++    uint16_t glyph = 0;
++    uint32_t n = OH_Drawing_FontTextToGlyphs(f, utf8, (uint32_t)strlen(utf8), TEXT_ENCODING_UTF8, &glyph, 1);
++    OH_Drawing_FontDestroy(f);
++    return n > 0 && glyph != 0;
++}
++
++// 为指定字符找系统回退字体（主字体缺字时用，CJK/emoji 不再画成豆腐块）。
++static OH_Drawing_Typeface *viva_match_fallback_typeface(const char *family, int bold, int32_t cp) {
++    OH_Drawing_FontMgr *mgr = viva_txt_font_mgr();
++    if (mgr == NULL) {
++        return NULL;
++    }
++    OH_Drawing_FontStyleStruct st;
++    memset(&st, 0, sizeof(st));
++    st.weight = bold ? FONT_WEIGHT_700 : FONT_WEIGHT_400;
++    st.width = FONT_WIDTH_NORMAL;
++    st.slant = FONT_STYLE_NORMAL;
++    const char *bcp47[] = {"zh-Hans", "zh-Hant", "en"};
++    OH_Drawing_Typeface *tf = OH_Drawing_FontMgrMatchFamilyStyleCharacter(
++        mgr, family != NULL ? family : "", st, bcp47, 3, cp);
++    if (tf == NULL) {
++        tf = OH_Drawing_FontMgrMatchFamilyStyleCharacter(mgr, "", st, NULL, 0, cp);
++    }
++    return tf;
++}
++
++// 多段文本（等宽终端行）：每段按 CellWidth 推到 Column 位置，可各段不同颜色/字体。
++static int viva_text_runs_rasterize(char **texts, const float *xs, const uint32_t *colors,
++                                    OH_Drawing_Typeface **tfs,
++                                    int count, float px, int bold,
++                                    uint32_t default_argb, float baseline, int skip, int w, int h,
++                                    uint8_t *out) {
++    if (count <= 0 || w <= 0 || h <= 0 || out == NULL) {
++        return 0;
++    }
++    OH_Drawing_Bitmap *bm = OH_Drawing_BitmapCreate();
++    if (bm == NULL) {
++        return 0;
++    }
++    OH_Drawing_BitmapFormat fmt;
++    fmt.colorFormat = COLOR_FORMAT_BGRA_8888;
++    fmt.alphaFormat = ALPHA_FORMAT_PREMUL;
++    OH_Drawing_BitmapBuild(bm, (uint32_t)w, (uint32_t)h, &fmt);
++    OH_Drawing_Canvas *cv = OH_Drawing_CanvasCreate();
++    OH_Drawing_CanvasBind(cv, bm);
++    OH_Drawing_CanvasClear(cv, 0);
++    OH_Drawing_Brush *brush = OH_Drawing_BrushCreate();
++    OH_Drawing_Typeface *font_tfs[16];
++    OH_Drawing_Font *fonts[16];
++    int nfonts = 0;
++    for (int i = 0; i < count; i++) {
++        const char *text = texts[i];
++        if (text == NULL || *text == '\0') {
++            continue;
++        }
++        OH_Drawing_Typeface *tf = tfs != NULL ? tfs[i] : NULL;
++        OH_Drawing_Font *f = NULL;
++        for (int k = 0; k < nfonts; k++) {
++            if (font_tfs[k] == tf) {
++                f = fonts[k];
++                break;
++            }
++        }
++        int temp = 0;
++        if (f == NULL) {
++            f = viva_font_new_tf(px, bold, tf);
++            if (f != NULL && nfonts < 16) {
++                font_tfs[nfonts] = tf;
++                fonts[nfonts] = f;
++                nfonts++;
++            } else if (f != NULL) {
++                temp = 1;
++            }
++        }
++        if (f == NULL) {
++            continue;
++        }
++        uint32_t argb = colors != NULL ? colors[i] : default_argb;
++        OH_Drawing_BrushSetColor(brush, argb);
++        OH_Drawing_CanvasAttachBrush(cv, brush);
++        OH_Drawing_TextBlob *blob = OH_Drawing_TextBlobCreateFromText(text, strlen(text), f, TEXT_ENCODING_UTF8);
++        if (blob != NULL) {
++            OH_Drawing_CanvasDrawTextBlob(cv, blob, xs[i] - (float)skip, baseline);
++            OH_Drawing_TextBlobDestroy(blob);
++        }
++        OH_Drawing_CanvasDetachBrush(cv);
++        if (temp) {
++            OH_Drawing_FontDestroy(f);
++        }
++    }
++    for (int k = 0; k < nfonts; k++) {
++        OH_Drawing_FontDestroy(fonts[k]);
++    }
++    OH_Drawing_BrushDestroy(brush);
++    void *pix = OH_Drawing_BitmapGetPixels(bm);
++    int ok = 0;
++    if (pix != NULL) {
++        memcpy(out, pix, (size_t)w * (size_t)h * 4);
++        ok = 1;
++    }
++    OH_Drawing_CanvasDestroy(cv);
++    OH_Drawing_BitmapDestroy(bm);
++    return ok;
++}
++*/
++import "C"
++
++import (
++	"fmt"
++	"strings"
++	"sync"
++	"unsafe"
++
++	"github.com/vivaui/viva/gfx"
++	"github.com/vivaui/viva/internal/platform"
++	"github.com/vivaui/viva/internal/softscene"
++	"github.com/vivaui/viva/internal/textmetrics"
++)
++
++type typefaceKey struct {
++	family string
++	bold   bool
++}
++
++type runeTypefaceKey struct {
++	family string
++	bold   bool
++	r      rune
++}
++
++var (
++	typefaceMu        sync.Mutex
++	typefaceCache     = map[typefaceKey]*C.OH_Drawing_Typeface{}
++	runeTypefaceMu    sync.Mutex
++	runeTypefaceCache = map[runeTypefaceKey]*C.OH_Drawing_Typeface{}
++)
++
++// typefaceFor returns a cached typeface for family (nil for the system default).
++func typefaceFor(family string, bold bool) *C.OH_Drawing_Typeface {
++	if family == "" {
++		return nil
++	}
++	key := typefaceKey{family: family, bold: bold}
++	typefaceMu.Lock()
++	defer typefaceMu.Unlock()
++	if tf, ok := typefaceCache[key]; ok {
++		return tf
++	}
++	cf := C.CString(family)
++	defer C.free(unsafe.Pointer(cf))
++	cBold := C.int(0)
++	if bold {
++		cBold = 1
++	}
++	tf := C.viva_match_typeface(cf, cBold)
++	typefaceCache[key] = tf
++	return tf
++}
++
++// typefaceForRune returns the typeface that should draw r: the family's own
++// face when it has the glyph, otherwise the system fallback face for that
++// character (CJK, emoji, symbols) so mono text is not drawn as tofu boxes.
++func typefaceForRune(family string, bold bool, r rune) *C.OH_Drawing_Typeface {
++	primary := typefaceFor(family, bold)
++	if r < 0x80 || primary == nil {
++		return primary
++	}
++	key := runeTypefaceKey{family: family, bold: bold, r: r}
++	runeTypefaceMu.Lock()
++	if tf, ok := runeTypefaceCache[key]; ok {
++		runeTypefaceMu.Unlock()
++		return tf
++	}
++	runeTypefaceMu.Unlock()
++	cr := C.CString(string(r))
++	defer C.free(unsafe.Pointer(cr))
++	if C.viva_typeface_has_glyph(primary, cr) != 0 {
++		runeTypefaceMu.Lock()
++		runeTypefaceCache[key] = primary
++		runeTypefaceMu.Unlock()
++		return primary
++	}
++	cf := C.CString(family)
++	defer C.free(unsafe.Pointer(cf))
++	cBold := C.int(0)
++	if bold {
++		cBold = 1
++	}
++	tf := C.viva_match_fallback_typeface(cf, cBold, C.int32_t(r))
++	if tf == nil {
++		tf = primary
++	}
++	runeTypefaceMu.Lock()
++	if len(runeTypefaceCache) > 8192 {
++		runeTypefaceCache = map[runeTypefaceKey]*C.OH_Drawing_Typeface{}
++	}
++	runeTypefaceCache[key] = tf
++	runeTypefaceMu.Unlock()
++	return tf
++}
++
++func familyForFace(face gfx.FontFace) string {
++	if name := gfx.FontFamilyName(face); name != "" {
++		return name
++	}
++	return interfaceFamily()
++}
++
++func familyForMono(face gfx.MonoFace) string {
++	if name := gfx.MonoFamilyName(face); name != "" {
++		return name
++	}
++	return defaultMonoFamily()
++}
++
++// measureTextFamily measures one line in the given logical size and family
++// ("" = system default). It measures at the device pixel size the rasterizer
++// uses and converts back to logical pixels, so layout, carets and mono cells
++// match the drawn glyph advances exactly.
++type measureKey struct {
++	value  string
++	size   float32
++	weight float32
++	family string
++}
++
++var (
++	measureMu    sync.Mutex
++	measureCache = map[measureKey]float32{}
++)
++
++func measureTextFamily(value string, size, weight float32, family string) float32 {
++	if value == "" || size <= 0 {
++		return 0
++	}
++	mk := measureKey{value: value, size: size, weight: weight, family: family}
++	measureMu.Lock()
++	if w, ok := measureCache[mk]; ok {
++		measureMu.Unlock()
++		return w
++	}
++	measureMu.Unlock()
++	scale := displayScale()
++	devicePx := size * scale
++	cBold := C.int(0)
++	if weight >= 600 {
++		cBold = 1
++	}
++	var width float32
++	ascii := true
++	for i := 0; i < len(value); i++ {
++		if value[i] >= 0x80 {
++			ascii = false
++			break
++		}
++	}
++	if ascii {
++		cs := C.CString(value)
++		defer C.free(unsafe.Pointer(cs))
++		width = float32(C.viva_text_width_tf(cs, C.float(devicePx), cBold, typefaceFor(family, weight >= 600)))
++	} else {
++		var total float32
++		for _, r := range value {
++			tf := typefaceForRune(family, weight >= 600, r)
++			cr := C.CString(string(r))
++			total += float32(C.viva_text_width_tf(cr, C.float(devicePx), cBold, tf))
++			C.free(unsafe.Pointer(cr))
++		}
++		width = total
++	}
++	result := width / scale
++	measureMu.Lock()
++	if len(measureCache) > 4096 {
++		measureCache = map[measureKey]float32{}
++	}
++	measureCache[mk] = result
++	measureMu.Unlock()
++	return result
++}
++
++// measureTextWidth keeps the interface-family entry for existing callers.
++func measureTextWidth(value string, size, weight float32) float32 {
++	return measureTextFamily(value, size, weight, interfaceFamily())
++}
++
++// fontMetrics returns logical ascent, descent and line gap for a family,
++// measured at the device pixel size the rasterizer uses.
++func fontMetrics(family string, size float32, weight float32) (ascent, descent, leading float32) {
++	if size <= 0 {
++		return 0, 0, 0
++	}
++	scale := displayScale()
++	devicePx := size * scale
++	var a, d, l C.float
++	cBold := C.int(0)
++	if weight >= 600 {
++		cBold = 1
++	}
++	C.viva_font_metrics_tf(typefaceFor(family, weight >= 600), C.float(devicePx), cBold, &a, &d, &l)
++	return float32(a) / scale, float32(d) / scale, float32(l) / scale
++}
++
++// ohosTextRasterizer 实现 softscene.Rasterizer。
++type ohosTextRasterizer struct {
++	cache map[textBitmapKey][]byte
++}
++
++type textBitmapKey struct {
++	value      string
++	family     string
++	px         float32
++	bold       bool
++	argb       uint32
++	skip, w, h int
++	cellWidth  float32
++	runs       string
++}
++
++func argbOf(c platform.Color) uint32 {
++	clamp := func(v float64) uint32 {
++		if v < 0 {
++			return 0
++		}
++		if v > 1 {
++			return 255
++		}
++		return uint32(v*255 + 0.5)
++	}
++	return clamp(c.Alpha)<<24 | clamp(c.Red)<<16 | clamp(c.Green)<<8 | clamp(c.Blue)
++}
++
++func labelFamily(label platform.TextLabel) string {
++	if label.Mono {
++		return familyForMono(label.MonoFace)
++	}
++	return familyForFace(label.Face)
++}
++
++// runeCellSpan returns how many terminal cells r occupies (wide CJK/emoji 2).
++func runeCellSpan(r rune) int {
++	switch {
++	case r >= 0x1100 && (r <= 0x115f || r == 0x2329 || r == 0x232a ||
++		(r >= 0x2e80 && r <= 0xa4cf && r != 0x303f) ||
++		(r >= 0xac00 && r <= 0xd7a3) || (r >= 0xf900 && r <= 0xfaff) ||
++		(r >= 0xfe10 && r <= 0xfe19) || (r >= 0xfe30 && r <= 0xfe6f) ||
++		(r >= 0xff00 && r <= 0xff60) || (r >= 0xffe0 && r <= 0xffe6) ||
++		(r >= 0x1f300 && r <= 0x1f64f) || (r >= 0x1f900 && r <= 0x1f9ff) ||
++		(r >= 0x20000 && r <= 0x3fffd)):
++		return 2
++	}
++	return 1
++}
++
++// Rasterize 画一行文本到 BGRA 预乘位图；lcd 恒为 false（灰度 AA）。
++// Rasterize 画一行文本到 BGRA 预乘位图；lcd 恒为 false（灰度 AA）。
++var rasterLogCount int
++
++func (r *ohosTextRasterizer) Rasterize(label platform.TextLabel, scale float32, skip, width, height int, allowLCD bool, dst []byte) ([]byte, bool, error) {
++	if label.Value == "" || width <= 0 || height <= 0 {
++		return dst[:0], false, nil
++	}
++	px := label.FontSize * scale
++	bold := label.Weight >= 600
++	family := labelFamily(label)
++	runSig := ""
++	if label.Mono && len(label.Runs) > 0 {
++		var b strings.Builder
++		for _, run := range label.Runs {
++			fmt.Fprintf(&b, "%d/%d/%d/%02x%02x%02x/%v/", run.Column, run.Bytes, run.Cells, run.Color.Red, run.Color.Green, run.Color.Blue, run.Underline)
++		}
++		runSig = b.String()
++	}
++	key := textBitmapKey{value: label.Value, family: family, px: px, bold: bold, argb: argbOf(label.Color), skip: skip, w: width, h: height, cellWidth: label.CellWidth, runs: runSig}
++	if cached, ok := r.cache[key]; ok {
++		return cached, false, nil
++	}
++
++	out := make([]byte, width*height*4)
++	cBold := C.int(0)
++	if bold {
++		cBold = 1
++	}
++	baseline := float32(0)
++	if label.Baseline > 0 {
++		baseline = label.Baseline * scale
++	}
++	if baseline <= 0 {
++		baseline = float32(textmetrics.LabelBaseline(height, float64(px)))
++	}
++	if label.Mono && label.CellWidth > 0 {
++		type glyphDraw struct {
++			text  string
++			x     float32
++			color uint32
++			tf    *C.OH_Drawing_Typeface
++		}
++		draws := make([]glyphDraw, 0, len(label.Value))
++		if len(label.Runs) > 0 {
++			offset := 0
++			for _, run := range label.Runs {
++				size := int(run.Bytes)
++				if size < 0 || offset+size > len(label.Value) {
++					break
++				}
++				part := label.Value[offset : offset+size]
++				offset += size
++				if part == "" {
++					continue
++				}
++				col := int(run.Column)
++				if col < 0 {
++					col = 0
++				}
++				argb := key.argb
++				colr := run.Color
++				if colr.Alpha > 0 || colr.Red > 0 || colr.Green > 0 || colr.Blue > 0 {
++					argb = argbOf(platform.Color{Red: float64(colr.Red), Green: float64(colr.Green), Blue: float64(colr.Blue), Alpha: float64(colr.Alpha)})
++				}
++				runes := []rune(part)
++				remaining := int(run.Cells)
++				for ri, r := range runes {
++					cells := runeCellSpan(r)
++					if ri == len(runes)-1 && remaining > 0 {
++						cells = remaining
++					} else if remaining > 0 && cells > remaining {
++						cells = remaining
++					}
++					if cells < 1 {
++						cells = 1
++					}
++					draws = append(draws, glyphDraw{
++						text:  string(r),
++						x:     float32(col) * label.CellWidth * scale,
++						color: argb,
++						tf:    typefaceForRune(family, bold, r),
++					})
++					col += cells
++					if remaining > 0 {
++						remaining -= cells
++					}
++				}
++			}
++		} else {
++			col := 0
++			for _, r := range label.Value {
++				draws = append(draws, glyphDraw{
++					text:  string(r),
++					x:     float32(col) * label.CellWidth * scale,
++					color: key.argb,
++					tf:    typefaceForRune(family, bold, r),
++				})
++				cells := runeCellSpan(r)
++				if cells < 1 {
++					cells = 1
++				}
++				col += cells
++			}
++		}
++		if len(draws) > 0 {
++			n := len(draws)
++			texts := make([]*C.char, n)
++			xs := make([]C.float, n)
++			colors := make([]C.uint32_t, n)
++			tfs := make([]*C.OH_Drawing_Typeface, n)
++			for i, d := range draws {
++				texts[i] = C.CString(d.text)
++				xs[i] = C.float(d.x)
++				colors[i] = C.uint32_t(d.color)
++				tfs[i] = d.tf
++			}
++			C.viva_text_runs_rasterize(&texts[0], &xs[0], &colors[0], &tfs[0], C.int(n),
++				C.float(px), cBold, C.uint32_t(key.argb),
++				C.float(baseline), C.int(skip), C.int(width), C.int(height),
++				(*C.uint8_t)(unsafe.Pointer(&out[0])))
++			for _, p := range texts {
++				if p != nil {
++					C.free(unsafe.Pointer(p))
++				}
++			}
++		}
++	} else {
++		cs := C.CString(label.Value)
++		defer C.free(unsafe.Pointer(cs))
++		C.viva_text_rasterize_tf(cs, C.float(px), cBold, typefaceFor(family, bold),
++			C.uint32_t(key.argb), C.float(baseline), C.int(skip), C.int(width), C.int(height),
++			(*C.uint8_t)(unsafe.Pointer(&out[0])))
++	}
++
++	if r.cache == nil {
++		r.cache = map[textBitmapKey][]byte{}
++	}
++	if len(r.cache) > 512 {
++		r.cache = map[textBitmapKey][]byte{}
++	}
++	r.cache[key] = out
++	return out, false, nil
++}
++
++// Spans：LCD 关闭时为空。
++func (r *ohosTextRasterizer) Spans() []softscene.Span { return nil }
++
++// DebugTextMetrics prints mono/family measurements for diagnostics.
++func DebugTextMetrics() string {
++	family := defaultMonoFamily()
++	var b strings.Builder
++	fmt.Fprintf(&b, "scale=%.2f monoFamily=%q", displayScale(), family)
++	for _, s := range []string{"M", "i", "W", "0", "a", " ", "abc", "aaaa"} {
++		fmt.Fprintf(&b, " %q=%.2f", s, measureTextFamily(s, 13, 400, family))
++	}
++	cell := textEngine{}.MonoCell(13, gfx.MonoSystem)
++	fmt.Fprintf(&b, " cell=%.3fx%.3f asc=%.3f desc=%.3f gap=%.3f", cell.Advance, cell.CellHeight(), cell.Ascent, cell.Descent, cell.LineGap)
++	return b.String()
++}
+diff --git a/internal/platform/ohos/textengine.go b/internal/platform/ohos/textengine.go
+new file mode 100644
+index 0000000..53a6141
+--- /dev/null
++++ b/internal/platform/ohos/textengine.go
+@@ -0,0 +1,161 @@
++package ohos
++
++import (
++	"sync"
++	"sync/atomic"
++
++	"github.com/vivaui/viva/gfx"
++)
++
++var interfaceFont struct {
++	mu         sync.RWMutex
++	family     string
++	generation atomic.Uint32
++}
++
++func interfaceFamily() string {
++	interfaceFont.mu.RLock()
++	family := interfaceFont.family
++	interfaceFont.mu.RUnlock()
++	return family
++}
++
++// textEngine 实现 gfx.TextEngine + FaceTextEngine + MonoCellEngine +
++// FontFamilyAware：所有度量都走 OH_Drawing_*（与光栅同一个字体族/字号/粗细），
++// 因此布局、命中与画出来的字形一致。
++type textEngine struct{}
++
++func (e textEngine) Width(value string, size, weight float32) float32 {
++	return measureTextFamily(value, size, weight, interfaceFamily())
++}
++
++func (e textEngine) Caret(value string, size, weight float32, offset int) float32 {
++	return caretFamily(value, size, weight, interfaceFamily(), offset)
++}
++
++func (e textEngine) Selection(dst []gfx.TextSpan, value string, size, weight float32, start, end int) []gfx.TextSpan {
++	return selectionFamily(dst, value, size, weight, interfaceFamily(), start, end)
++}
++
++func (e textEngine) OffsetAt(value string, size, weight, x float32) int {
++	return offsetAtFamily(value, size, weight, interfaceFamily(), x)
++}
++
++// ---- FaceTextEngine ----
++
++func (e textEngine) WidthFace(value string, style gfx.TextStyle) float32 {
++	return measureTextFamily(value, style.Size, style.Weight, familyForFace(style.Face))
++}
++
++func (e textEngine) CaretFace(value string, style gfx.TextStyle, offset int) float32 {
++	return caretFamily(value, style.Size, style.Weight, familyForFace(style.Face), offset)
++}
++
++func (e textEngine) SelectionFace(dst []gfx.TextSpan, value string, style gfx.TextStyle, start, end int) []gfx.TextSpan {
++	return selectionFamily(dst, value, style.Size, style.Weight, familyForFace(style.Face), start, end)
++}
++
++func (e textEngine) HitFace(value string, style gfx.TextStyle, x float32) gfx.TextHit {
++	family := familyForFace(style.Face)
++	offset := offsetAtFamily(value, style.Size, style.Weight, family, x)
++	return gfx.TextHit{Offset: offset, X: caretFamily(value, style.Size, style.Weight, family, offset)}
++}
++
++// ---- MonoCellEngine ----
++
++func (e textEngine) MonoCell(size float32, face gfx.MonoFace) gfx.MonoCellMetrics {
++	if size <= 0 {
++		return gfx.MonoCellMetrics{}
++	}
++	family := familyForMono(face)
++	advance := measureTextFamily("M", size, 400, family)
++	if advance <= 0 {
++		advance = measureTextFamily("0", size, 400, family)
++	}
++	ascent, descent, leading := fontMetrics(family, size, 400)
++	if advance <= 0 || ascent <= 0 {
++		return gfx.MonoCellMetrics{}
++	}
++	return gfx.MonoCellMetrics{
++		Advance: advance,
++		Ascent:  ascent,
++		Descent: descent,
++		LineGap: leading,
++	}
++}
++
++// ---- FontFamilyAware ----
++
++func (e textEngine) SetFontFamily(family string) {
++	interfaceFont.mu.Lock()
++	changed := interfaceFont.family != family
++	if changed {
++		interfaceFont.family = family
++	}
++	interfaceFont.mu.Unlock()
++	if changed {
++		interfaceFont.generation.Add(1)
++	}
++}
++
++func (e textEngine) FontGeneration() uint32 { return interfaceFont.generation.Load() }
++
++// TextEngine 返回鸿蒙的文本度量引擎（供 app 的 nativeTextEngine 使用）。
++func TextEngine() gfx.TextEngine { return textEngine{} }
++
++func clampOffset(value string, offset int) int {
++	if offset < 0 {
++		return 0
++	}
++	if offset > len(value) {
++		return len(value)
++	}
++	// Align to a UTF-8 rune boundary at or before offset.
++	for offset > 0 && offset < len(value) && (value[offset]&0xC0) == 0x80 {
++		offset--
++	}
++	return offset
++}
++
++func caretFamily(value string, size, weight float32, family string, offset int) float32 {
++	offset = clampOffset(value, offset)
++	if offset <= 0 {
++		return 0
++	}
++	return measureTextFamily(value[:offset], size, weight, family)
++}
++
++func selectionFamily(dst []gfx.TextSpan, value string, size, weight float32, family string, start, end int) []gfx.TextSpan {
++	start = clampOffset(value, start)
++	end = clampOffset(value, end)
++	if start > end {
++		start, end = end, start
++	}
++	if start >= end {
++		return dst
++	}
++	x0 := caretFamily(value, size, weight, family, start)
++	x1 := caretFamily(value, size, weight, family, end)
++	return append(dst, gfx.TextSpan{X: x0, Width: x1 - x0})
++}
++
++func offsetAtFamily(value string, size, weight float32, family string, x float32) int {
++	best := 0
++	bestDist := float32(0)
++	first := true
++	consider := func(offset int) {
++		cx := caretFamily(value, size, weight, family, offset)
++		d := cx - x
++		if d < 0 {
++			d = -d
++		}
++		if first || d < bestDist {
++			best, bestDist, first = offset, d, false
++		}
++	}
++	for i := range value {
++		consider(i)
++	}
++	consider(len(value))
++	return best
++}
+diff --git a/internal/platform/ohos/textinput.go b/internal/platform/ohos/textinput.go
+new file mode 100644
+index 0000000..4882595
+--- /dev/null
++++ b/internal/platform/ohos/textinput.go
+@@ -0,0 +1,269 @@
++package ohos
++
++import (
++	"fmt"
++	"sync"
++
++	"github.com/vivaui/viva/internal/platform"
++	"github.com/vivaui/viva/text"
++)
++
++// The native text editor bridge.
++//
++// The ArkUI host keeps one hidden/transparent TextInput (or TextArea) over the
++// field Viva reports through Frame.TextInput, so the platform input method,
++// selection and keyboard editing work the way native apps do. The host polls
++// the current desired editor state (textInputMeta + textInputValue) and sends
++// edit/selection events back (TextInputEvent), which the backend turns into
++// platform.TextEvents for the application.
++
++type textSnap struct {
++	rev   int
++	body  string
++	meta  string
++	value string
++}
++
++var (
++	textStateMu sync.Mutex
++	textSnaps   = make(map[int]*textSnap)
++)
++
++func utf16Index(value string, runeIndex int) int {
++	if runeIndex <= 0 {
++		return 0
++	}
++	units := 0
++	seen := 0
++	for _, r := range value {
++		if seen >= runeIndex {
++			break
++		}
++		if r >= 0x10000 {
++			units += 2
++		} else {
++			units++
++		}
++		seen++
++	}
++	return units
++}
++
++func runeIndexFromUTF16(value string, offset int) int {
++	if offset <= 0 {
++		return 0
++	}
++	units := 0
++	runes := 0
++	for _, r := range value {
++		w := 1
++		if r >= 0x10000 {
++			w = 2
++		}
++		if units+w > offset {
++			break
++		}
++		units += w
++		runes++
++		if units == offset {
++			break
++		}
++	}
++	return runes
++}
++
++func argbString(c platform.Color) uint32 {
++	clamp := func(v float64) uint32 {
++		if v < 0 {
++			return 0
++		}
++		if v > 1 {
++			return 255
++		}
++		return uint32(v*255 + 0.5)
++	}
++	return clamp(c.Alpha)<<24 | clamp(c.Red)<<16 | clamp(c.Green)<<8 | clamp(c.Blue)
++}
++
++// publishTextInput snapshots the current native editor state for the host to
++// poll. Called on the application event loop.
++func (w *window) publishTextInput() {
++	if w == nil {
++		return
++	}
++	active := w.hasTextInput && w.textInput.OnEvent != nil && !w.textInput.Terminal
++	ti := w.textInput
++	value := ti.State.Value
++	selStart, selEnd := 0, 0
++	compStart, compEnd := 0, 0
++	if active {
++		selStart = utf16Index(value, ti.State.Selection.Start)
++		selEnd = utf16Index(value, ti.State.Selection.End)
++		if ti.State.Composing {
++			compStart = utf16Index(value, ti.State.Composition.Start)
++			compEnd = utf16Index(value, ti.State.Composition.End)
++		}
++	}
++	flags := func(b bool) int {
++		if b {
++			return 1
++		}
++		return 0
++	}
++	scale := w.size.Scale
++	if scale <= 0 {
++		scale = displayScale()
++	}
++	body := fmt.Sprintf("%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
++		flags(active), ti.X*scale, ti.Y*scale, ti.Width*scale, ti.Height*scale, ti.FontSize*scale,
++		flags(ti.Multiline), flags(ti.Secure), flags(ti.HideNativeOverlays),
++		selStart, selEnd, compStart, compEnd,
++		flags(ti.State.Composing), argbString(ti.Color), w.textBg)
++
++	textStateMu.Lock()
++	snap := textSnaps[w.id]
++	if snap == nil {
++		snap = &textSnap{meta: "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"}
++		textSnaps[w.id] = snap
++	}
++	if body != snap.body {
++		snap.rev++
++		snap.body = body
++	}
++	if snap.rev == 0 {
++		snap.rev = 1
++	}
++	snap.meta = fmt.Sprintf("%d,%s", snap.rev, body)
++	snap.value = value
++	textStateMu.Unlock()
++}
++
++// TextInputMeta returns the revision and geometry/state of the native editor,
++// comma separated: rev,active,x,y,w,h,fontSize,multiline,secure,hide,selStart,
++// selEnd,compStart,compEnd,composing,argb.
++func TextInputMeta(windowID int) string {
++	textStateMu.Lock()
++	defer textStateMu.Unlock()
++	if snap := textSnaps[windowID]; snap != nil {
++		return snap.meta
++	}
++	return "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
++}
++
++// TextInputValue returns the current editor text.
++func TextInputValue(windowID int) string {
++	textStateMu.Lock()
++	defer textStateMu.Unlock()
++	if snap := textSnaps[windowID]; snap != nil {
++		return snap.value
++	}
++	return ""
++}
++
++// TextInputEvent is called by the host when the native editor changed.
++// kind: 0 = text changed, 1 = selection changed. selStart/selEnd are UTF-16
++// offsets. previewValue is non-empty while the input method composes.
++func TextInputEvent(windowID, kind int, value string, selStart, selEnd int, previewValue string, previewOffset int) {
++	curMu.Lock()
++	app := curApp
++	curMu.Unlock()
++	if app == nil {
++		return
++	}
++	app.post(func() { app.textInputEvent(windowID, kind, value, selStart, selEnd, previewValue, previewOffset) })
++}
++
++func (a *application) textInputEvent(windowID, kind int, value string, selStart, selEnd int, previewValue string, previewOffset int) {
++	w := a.windowByID(windowID)
++	if w == nil {
++		return
++	}
++	w.handleTextInputEvent(kind, value, selStart, selEnd, previewValue, previewOffset)
++}
++
++func (w *window) applyTextEvent(event platform.TextEvent) bool {
++	if !w.hasTextInput || w.textInput.OnEvent == nil {
++		return false
++	}
++	next, err := w.textInput.OnEvent(event)
++	if err != nil {
++		noteErr("OnEvent 返回错：%v", err)
++		return false
++	}
++	w.textInput.State = next
++	return true
++}
++
++func (w *window) redrawTextInput() {
++	var frame platform.Frame
++	if redraw := w.cfg.TextRedraw(); redraw != nil {
++		f, err := redraw()
++		if err != nil {
++			noteErr("TextRedraw 失败：%v", err)
++			return
++		}
++		frame = f
++	}
++	ti := w.textInput
++	frame.TextInput = platform.TextInputUpdate{Changed: true, Input: &ti}
++	w.showFrame(frame)
++}
++
++func (w *window) handleTextInputEvent(kind int, value string, selStart, selEnd int, previewValue string, previewOffset int) {
++	if !w.hasTextInput || w.textInput.OnEvent == nil || w.textInput.Terminal {
++		return
++	}
++	if previewValue != "" {
++		// Composition is still under way; the final commit arrives with an
++		// empty preview and the full new value.
++		return
++	}
++	state := w.textInput.State
++	changed := false
++	if kind == 0 {
++		if value != state.Value {
++			oldRunes := []rune(state.Value)
++			newRunes := []rune(value)
++			prefix := 0
++			for prefix < len(oldRunes) && prefix < len(newRunes) && oldRunes[prefix] == newRunes[prefix] {
++				prefix++
++			}
++			suffix := 0
++			for suffix < len(oldRunes)-prefix && suffix < len(newRunes)-prefix &&
++				oldRunes[len(oldRunes)-1-suffix] == newRunes[len(newRunes)-1-suffix] {
++				suffix++
++			}
++			oldEnd := len(oldRunes) - suffix
++			newEnd := len(newRunes) - suffix
++			event := platform.TextEvent{
++				Kind:           platform.TextInsert,
++				Text:           string(newRunes[prefix:newEnd]),
++				HasReplacement: true,
++				Replacement:    text.Range{Start: prefix, End: oldEnd},
++			}
++			if w.applyTextEvent(event) {
++				changed = true
++			}
++			state = w.textInput.State
++		}
++		rs := runeIndexFromUTF16(value, selStart)
++		re := runeIndexFromUTF16(value, selEnd)
++		if rs != state.Selection.Start || re != state.Selection.End {
++			if w.applyTextEvent(platform.TextEvent{Kind: platform.TextSetSelection, Selection: text.Range{Start: rs, End: re}}) {
++				changed = true
++			}
++		}
++	} else if kind == 1 {
++		rs := runeIndexFromUTF16(state.Value, selStart)
++		re := runeIndexFromUTF16(state.Value, selEnd)
++		if rs != state.Selection.Start || re != state.Selection.End {
++			if w.applyTextEvent(platform.TextEvent{Kind: platform.TextSetSelection, Selection: text.Range{Start: rs, End: re}}) {
++				changed = true
++			}
++		}
++	}
++	if changed {
++		w.publishTextInput()
++		w.redrawTextInput()
++	}
++}
+diff --git a/internal/platform/ohos/vk.go b/internal/platform/ohos/vk.go
+new file mode 100644
+index 0000000..599ba22
+--- /dev/null
++++ b/internal/platform/ohos/vk.go
+@@ -0,0 +1,657 @@
++// viva-ohos spike M4 · 流水线化的 Vulkan 上传路径（Viva 光栅 → staging → swapchain）
++//
++// M2 是一条「一帧走完再下一帧」的同步路径：ticker 等 16ms → 光栅 → 换序 → 提交 →
++// present → vkQueueWaitIdle。每帧都在等上一帧彻底结束，延迟 2~3 个帧周期，
++// 鼠标移动时能看到指针标记落后于真实指针。
++//
++// M4 改成标准的帧中帧结构（2 帧在飞）：
++//   - 每帧槽位（framesInFlight=2）各有命令缓冲、acquire 信号量、围栏、staging；
++//   - 每次提交后不再 vkQueueWaitIdle，靠「围栏 + 信号量」同步，节奏交给 swapchain
++//     的 FIFO present（acquire 阻塞 = 天然 vsync 节流）；
++//   - 被 present 等待的 render-finished 信号量按「swapchain 图像」持有（present
++//     完成前同一图像不会被再次 acquire，所以按图像复用是安全的）。
++package ohos
++
++/*
++#cgo LDFLAGS: -lvulkan
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <vulkan/vulkan.h>
++#include <vulkan/vulkan_ohos.h>
++
++static inline uint32_t viva_api_version(uint32_t major, uint32_t minor, uint32_t patch) {
++    return (uint32_t)VK_MAKE_API_VERSION(0, major, minor, patch);
++}
++
++static inline VkResult viva_create_surface(VkInstance inst, uintptr_t window, VkSurfaceKHR *out) {
++    VkSurfaceCreateInfoOHOS ci;
++    memset(&ci, 0, sizeof(ci));
++    ci.sType = VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS;
++    ci.flags = 0;
++    ci.window = (OHNativeWindow *)window;
++    return vkCreateSurfaceOHOS(inst, &ci, NULL, out);
++}
++*/
++import "C"
++
++import (
++	"fmt"
++	"runtime"
++	"unsafe"
++)
++
++const framesInFlight = 2
++
++type stageBuf struct {
++	buf  C.VkBuffer
++	mem  C.VkDeviceMemory
++	ptr  unsafe.Pointer
++	size int
++}
++
++type vkCtx struct {
++	instance C.VkInstance
++	phys     C.VkPhysicalDevice
++	device   C.VkDevice
++	queue    C.VkQueue
++	qfam     C.uint32_t
++
++	surface   C.VkSurfaceKHR
++	swapchain C.VkSwapchainKHR
++	format    C.VkFormat
++	extent    C.VkExtent2D
++	images    []C.VkImage
++	layouts   []C.VkImageLayout
++
++	cmdPool C.VkCommandPool
++	cmdBufs [framesInFlight]C.VkCommandBuffer
++	semAval [framesInFlight]C.VkSemaphore
++	fence   [framesInFlight]C.VkFence
++	semDone []C.VkSemaphore // 每张 swapchain 图像一个
++	stage   [framesInFlight]stageBuf
++
++	frameIdx uint64
++}
++
++// cSlot 把一个值放进 C 堆并返回它的地址（原因见 M1：cgoCheckUnknownPointer 会扫
++// 指针所在的 Go 对象，vkCtx 带 chan/slice，所以句柄不能取 &c.xxx）。
++func cSlot[T any](v T) *T {
++	p := (*T)(C.malloc(C.size_t(unsafe.Sizeof(v))))
++	if p == nil {
++		panic("cSlot: C.malloc 失败")
++	}
++	*p = v
++	return p
++}
++
++// newPresenter 创建一个绑定到 OHNativeWindow 的呈现器（instance/surface/swapchain/staging）。
++func newPresenter(window uintptr, width, height int32) (*vkCtx, error) {
++	if width <= 0 || height <= 0 {
++		return nil, fmt.Errorf("ohos: 非法尺寸 %dx%d", width, height)
++	}
++	c := &vkCtx{}
++	if err := c.init(window, width, height); err != nil {
++		c.destroy()
++		return nil, err
++	}
++	return c, nil
++}
++
++func (c *vkCtx) close() { c.destroy() }
++
++func ohosLogf(format string, args ...any) {
++	logf(format, args...)
++}
++
++func (c *vkCtx) init(window uintptr, width, height int32) error {
++	var pinner runtime.Pinner
++	defer pinner.Unpin()
++
++	// ---- 1. instance ----
++	appName := C.CString("viva-ohos-spike")
++	engName := C.CString("viva")
++	defer C.free(unsafe.Pointer(appName))
++	defer C.free(unsafe.Pointer(engName))
++
++	var app C.VkApplicationInfo
++	app.sType = C.VK_STRUCTURE_TYPE_APPLICATION_INFO
++	app.pApplicationName = appName
++	app.applicationVersion = 1
++	app.pEngineName = engName
++	app.engineVersion = 1
++	app.apiVersion = C.viva_api_version(1, 1, 0)
++	pinner.Pin(&app)
++
++	extNames := []string{"VK_KHR_surface", "VK_OHOS_surface"}
++	cExts := make([]*C.char, len(extNames))
++	for i, s := range extNames {
++		cExts[i] = C.CString(s)
++	}
++	pinner.Pin(&cExts[0])
++	defer func() {
++		for _, p := range cExts {
++			C.free(unsafe.Pointer(p))
++		}
++	}()
++
++	var ici C.VkInstanceCreateInfo
++	ici.sType = C.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
++	ici.pApplicationInfo = &app
++	ici.enabledExtensionCount = C.uint32_t(len(cExts))
++	ici.ppEnabledExtensionNames = (**C.char)(unsafe.Pointer(&cExts[0]))
++
++	var inst C.VkInstance
++	if res := C.vkCreateInstance(&ici, nil, &inst); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkCreateInstance -> %d", int(res))
++	}
++	c.instance = inst
++
++	// ---- 2. 物理设备 ----
++	var devCount C.uint32_t = 1
++	var phys C.VkPhysicalDevice
++	if res := C.vkEnumeratePhysicalDevices(c.instance, &devCount, &phys); res != C.VK_SUCCESS || devCount == 0 {
++		return fmt.Errorf("vkEnumeratePhysicalDevices -> %d count=%d", int(res), int(devCount))
++	}
++	c.phys = phys
++
++	var props C.VkPhysicalDeviceProperties
++	C.vkGetPhysicalDeviceProperties(phys, &props)
++	api := uint32(props.apiVersion)
++	ohosLogf("Vulkan 物理设备：%s，API %d.%d.%d，vendor=0x%x device=0x%x",
++		C.GoString(&props.deviceName[0]),
++		(api>>22)&0x7f, (api>>12)&0x3ff, api&0xfff,
++		uint32(props.vendorID), uint32(props.deviceID))
++
++	// ---- 3. surface ----
++	var surf C.VkSurfaceKHR
++	if res := C.viva_create_surface(c.instance, C.uintptr_t(window), &surf); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkCreateSurfaceOHOS -> %d", int(res))
++	}
++	c.surface = surf
++
++	// ---- 4. 队列族：图形 + present ----
++	var qfCount C.uint32_t
++	C.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, nil)
++	if qfCount == 0 {
++		return fmt.Errorf("没有队列族")
++	}
++	qfProps := make([]C.VkQueueFamilyProperties, int(qfCount))
++	C.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, &qfProps[0])
++
++	found := false
++	for i := 0; i < int(qfCount); i++ {
++		var support C.VkBool32
++		C.vkGetPhysicalDeviceSurfaceSupportKHR(phys, C.uint32_t(i), surf, &support)
++		if uint32(qfProps[i].queueFlags)&uint32(C.VK_QUEUE_GRAPHICS_BIT) != 0 && support != 0 {
++			c.qfam = C.uint32_t(i)
++			found = true
++			break
++		}
++	}
++	if !found {
++		return fmt.Errorf("没有同时支持图形与 present 的队列族")
++	}
++
++	// ---- 5. 逻辑设备 ----
++	prior := C.float(1.0)
++	pinner.Pin(&prior)
++	var qci C.VkDeviceQueueCreateInfo
++	qci.sType = C.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
++	qci.queueFamilyIndex = c.qfam
++	qci.queueCount = 1
++	qci.pQueuePriorities = &prior
++	pinner.Pin(&qci)
++
++	devExt := C.CString("VK_KHR_swapchain")
++	defer C.free(unsafe.Pointer(devExt))
++	devExts := []*C.char{devExt}
++	pinner.Pin(&devExts[0])
++
++	var dci C.VkDeviceCreateInfo
++	dci.sType = C.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
++	dci.queueCreateInfoCount = 1
++	dci.pQueueCreateInfos = &qci
++	dci.enabledExtensionCount = 1
++	dci.ppEnabledExtensionNames = (**C.char)(unsafe.Pointer(&devExts[0]))
++
++	var dev C.VkDevice
++	if res := C.vkCreateDevice(phys, &dci, nil, &dev); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkCreateDevice -> %d", int(res))
++	}
++	c.device = dev
++	var queue C.VkQueue
++	C.vkGetDeviceQueue(dev, c.qfam, 0, &queue)
++	c.queue = queue
++
++	// ---- 6. swapchain ----
++	if err := c.createSwapchain(width, height); err != nil {
++		return err
++	}
++
++	// ---- 7. 命令池 / 命令缓冲（每帧槽位一个）----
++	var pci C.VkCommandPoolCreateInfo
++	pci.sType = C.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
++	pci.flags = C.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
++	pci.queueFamilyIndex = c.qfam
++	if res := C.vkCreateCommandPool(c.device, &pci, nil, &c.cmdPool); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkCreateCommandPool -> %d", int(res))
++	}
++
++	var cbai C.VkCommandBufferAllocateInfo
++	cbai.sType = C.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
++	cbai.commandPool = c.cmdPool
++	cbai.level = C.VK_COMMAND_BUFFER_LEVEL_PRIMARY
++	cbai.commandBufferCount = framesInFlight
++	var bufs [framesInFlight]C.VkCommandBuffer
++	if res := C.vkAllocateCommandBuffers(c.device, &cbai, &bufs[0]); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkAllocateCommandBuffers -> %d", int(res))
++	}
++	c.cmdBufs = bufs
++
++	// ---- 8. 信号量 / 围栏（每帧槽位）----
++	var sci C.VkSemaphoreCreateInfo
++	sci.sType = C.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
++	for i := 0; i < framesInFlight; i++ {
++		if res := C.vkCreateSemaphore(c.device, &sci, nil, &c.semAval[i]); res != C.VK_SUCCESS {
++			return fmt.Errorf("vkCreateSemaphore(avail[%d]) -> %d", i, int(res))
++		}
++		var fci C.VkFenceCreateInfo
++		fci.sType = C.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
++		fci.flags = C.VK_FENCE_CREATE_SIGNALED_BIT
++		if res := C.vkCreateFence(c.device, &fci, nil, &c.fence[i]); res != C.VK_SUCCESS {
++			return fmt.Errorf("vkCreateFence[%d] -> %d", i, int(res))
++		}
++	}
++
++	// ---- 9. render-finished 信号量（每张 swapchain 图像一个）----
++	c.semDone = make([]C.VkSemaphore, len(c.images))
++	for i := range c.semDone {
++		if res := C.vkCreateSemaphore(c.device, &sci, nil, &c.semDone[i]); res != C.VK_SUCCESS {
++			return fmt.Errorf("vkCreateSemaphore(done[%d]) -> %d", i, int(res))
++		}
++	}
++
++	// ---- 10. staging buffer（每帧槽位一个，双缓冲避免上一帧还在拷就读写）----
++	for i := 0; i < framesInFlight; i++ {
++		if err := c.createStaging(&c.stage[i]); err != nil {
++			return err
++		}
++	}
++
++	ohosLogf("Vulkan 初始化完成：%dx%d format=%d，%d 帧在飞（流水线）",
++		uint32(c.extent.width), uint32(c.extent.height), int32(c.format), framesInFlight)
++	return nil
++}
++
++func (c *vkCtx) createSwapchain(width, height int32) error {
++	var caps C.VkSurfaceCapabilitiesKHR
++	if res := C.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c.phys, c.surface, &caps); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkGetPhysicalDeviceSurfaceCapabilitiesKHR -> %d", int(res))
++	}
++	if uint32(caps.supportedUsageFlags)&uint32(C.VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0 {
++		return fmt.Errorf("surface 不支持 TRANSFER_DST 用途（usage=0x%x）", uint32(caps.supportedUsageFlags))
++	}
++
++	var n C.uint32_t
++	C.vkGetPhysicalDeviceSurfaceFormatsKHR(c.phys, c.surface, &n, nil)
++	if n == 0 {
++		return fmt.Errorf("surface 没有可用格式")
++	}
++	formats := make([]C.VkSurfaceFormatKHR, int(n))
++	C.vkGetPhysicalDeviceSurfaceFormatsKHR(c.phys, c.surface, &n, &formats[0])
++	fnames := make([]string, 0, len(formats))
++	for _, f := range formats {
++		fnames = append(fnames, fmt.Sprintf("%d/%d", int32(f.format), int32(f.colorSpace)))
++	}
++	ohosLogf("surface 格式（format/colorSpace）：%v", fnames)
++	chosen := formats[0]
++	for _, f := range formats {
++		if f.format == C.VK_FORMAT_R8G8B8A8_UNORM || f.format == C.VK_FORMAT_B8G8R8A8_UNORM {
++			chosen = f
++			break
++		}
++	}
++	c.format = chosen.format
++
++	extent := caps.currentExtent
++	if extent.width == 0xFFFFFFFF || extent.height == 0xFFFFFFFF {
++		extent.width = C.uint32_t(width)
++		extent.height = C.uint32_t(height)
++	}
++	c.extent = extent
++
++	// present 模式：能 MAILBOX（丢弃旧帧、延迟最低）就用它，否则 FIFO（vsync）。
++	presentMode := C.VkPresentModeKHR(C.VK_PRESENT_MODE_FIFO_KHR)
++	var pmCount C.uint32_t
++	C.vkGetPhysicalDeviceSurfacePresentModesKHR(c.phys, c.surface, &pmCount, nil)
++	if pmCount > 0 {
++		pms := make([]C.VkPresentModeKHR, int(pmCount))
++		C.vkGetPhysicalDeviceSurfacePresentModesKHR(c.phys, c.surface, &pmCount, &pms[0])
++		names := make([]string, 0, len(pms))
++		for _, pm := range pms {
++			names = append(names, fmt.Sprintf("%d", int32(pm)))
++			if pm == C.VK_PRESENT_MODE_MAILBOX_KHR {
++				presentMode = pm
++			}
++		}
++		ohosLogf("present 模式：%v → 选 %d（0=FIFO 1=MAILBOX 2=IMMEDIATE）", names, int32(presentMode))
++	}
++
++	// 图像数：MAILBOX 下多给一张（旧帧直接被丢，不加深显示延迟），用来松开 acquire 的等待。
++	imgCount := caps.minImageCount
++	if presentMode == C.VK_PRESENT_MODE_MAILBOX_KHR {
++		imgCount++
++	}
++	if caps.maxImageCount > 0 && imgCount > caps.maxImageCount {
++		imgCount = caps.maxImageCount
++	}
++
++	alpha := C.VkCompositeAlphaFlagsKHR(C.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
++	if uint32(caps.supportedCompositeAlpha)&uint32(C.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0 {
++		for _, cand := range []C.VkCompositeAlphaFlagsKHR{
++			C.VkCompositeAlphaFlagsKHR(C.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR),
++			C.VkCompositeAlphaFlagsKHR(C.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR),
++			C.VkCompositeAlphaFlagsKHR(C.VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR),
++		} {
++			if uint32(caps.supportedCompositeAlpha)&uint32(cand) != 0 {
++				alpha = cand
++				break
++			}
++		}
++	}
++
++	var ci C.VkSwapchainCreateInfoKHR
++	ci.sType = C.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR
++	ci.surface = c.surface
++	ci.minImageCount = imgCount
++	ci.imageFormat = chosen.format
++	ci.imageColorSpace = chosen.colorSpace
++	ci.imageExtent = extent
++	ci.imageArrayLayers = 1
++	ci.imageUsage = C.VkImageUsageFlags(C.VK_IMAGE_USAGE_TRANSFER_DST_BIT)
++	ci.imageSharingMode = C.VK_SHARING_MODE_EXCLUSIVE
++	ci.preTransform = caps.currentTransform
++	ci.compositeAlpha = C.VkCompositeAlphaFlagBitsKHR(alpha)
++	ci.presentMode = presentMode
++	ci.clipped = C.VK_TRUE
++
++	if res := C.vkCreateSwapchainKHR(c.device, &ci, nil, &c.swapchain); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkCreateSwapchainKHR -> %d", int(res))
++	}
++
++	var count C.uint32_t
++	if res := C.vkGetSwapchainImagesKHR(c.device, c.swapchain, &count, nil); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkGetSwapchainImagesKHR(count) -> %d", int(res))
++	}
++	if count == 0 {
++		return fmt.Errorf("swapchain 没有图像")
++	}
++	c.images = make([]C.VkImage, int(count))
++	if res := C.vkGetSwapchainImagesKHR(c.device, c.swapchain, &count, &c.images[0]); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkGetSwapchainImagesKHR -> %d", int(res))
++	}
++	c.layouts = make([]C.VkImageLayout, len(c.images))
++	for i := range c.layouts {
++		c.layouts[i] = C.VK_IMAGE_LAYOUT_UNDEFINED
++	}
++	ohosLogf("swapchain：%d 张图像，格式 %d，扩展 %dx%d，usage=TRANSFER_DST",
++		len(c.images), int32(chosen.format), uint32(extent.width), uint32(extent.height))
++	return nil
++}
++
++func (c *vkCtx) createStaging(s *stageBuf) error {
++	size := C.VkDeviceSize(uint64(c.extent.width) * uint64(c.extent.height) * 4)
++
++	var bci C.VkBufferCreateInfo
++	bci.sType = C.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
++	bci.size = size
++	bci.usage = C.VkBufferUsageFlags(C.VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
++	bci.sharingMode = C.VK_SHARING_MODE_EXCLUSIVE
++	if res := C.vkCreateBuffer(c.device, &bci, nil, &s.buf); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkCreateBuffer(staging) -> %d", int(res))
++	}
++
++	var req C.VkMemoryRequirements
++	C.vkGetBufferMemoryRequirements(c.device, s.buf, &req)
++
++	var mp C.VkPhysicalDeviceMemoryProperties
++	C.vkGetPhysicalDeviceMemoryProperties(c.phys, &mp)
++
++	chosen := C.uint32_t(0xFFFFFFFF)
++	for i := C.uint32_t(0); i < mp.memoryTypeCount; i++ {
++		if uint32(req.memoryTypeBits)&(1<<uint32(i)) == 0 {
++			continue
++		}
++		flags := uint32(mp.memoryTypes[i].propertyFlags)
++		if flags&uint32(C.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 &&
++			flags&uint32(C.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 {
++			chosen = i
++			break
++		}
++	}
++	if chosen == 0xFFFFFFFF {
++		return fmt.Errorf("没有 HOST_VISIBLE|HOST_COHERENT 的显存类型")
++	}
++
++	var mai C.VkMemoryAllocateInfo
++	mai.sType = C.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
++	mai.allocationSize = req.size
++	mai.memoryTypeIndex = chosen
++	if res := C.vkAllocateMemory(c.device, &mai, nil, &s.mem); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkAllocateMemory(staging) -> %d", int(res))
++	}
++	if res := C.vkBindBufferMemory(c.device, s.buf, s.mem, 0); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkBindBufferMemory -> %d", int(res))
++	}
++	if res := C.vkMapMemory(c.device, s.mem, 0, size, 0, &s.ptr); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkMapMemory -> %d", int(res))
++	}
++	s.size = int(size)
++	ohosLogf("staging buffer 就绪：%d 字节（HOST_VISIBLE|HOST_COHERENT，type %d）", s.size, uint32(chosen))
++	return nil
++}
++
++// present 把一帧 RGBA 像素（w*h*4）上传到 swapchain 并 present。
++// 事件循环驱动：有帧才调用（Viva 的窗口也是空闲不画）。
++func (c *vkCtx) present(pix []byte) error {
++	slot := int(c.frameIdx % framesInFlight)
++	c.frameIdx++
++
++	var fenceSlot C.VkFence = c.fence[slot]
++	if res := C.vkWaitForFences(c.device, 1, &fenceSlot, C.VK_TRUE, C.uint64_t(100_000_000)); res != C.VK_SUCCESS {
++		if res == C.VK_TIMEOUT {
++			return nil
++		}
++		return fmt.Errorf("vkWaitForFences[%d] -> %d", slot, int(res))
++	}
++	if res := C.vkResetFences(c.device, 1, &fenceSlot); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkResetFences[%d] -> %d", slot, int(res))
++	}
++
++	// 写进本槽位的 staging（host-visible，写完即可见）
++	dst := unsafe.Slice((*byte)(c.stage[slot].ptr), c.stage[slot].size)
++	n := len(dst)
++	if len(pix) < n {
++		n = len(pix)
++	}
++	copy(dst[:n], pix[:n])
++
++	idxSlot := cSlot(C.uint32_t(0))
++	defer C.free(unsafe.Pointer(idxSlot))
++	semAvalSlot := cSlot(c.semAval[slot])
++	defer C.free(unsafe.Pointer(semAvalSlot))
++	cmdBufSlot := cSlot(c.cmdBufs[slot])
++	defer C.free(unsafe.Pointer(cmdBufSlot))
++	swapchainSlot := cSlot(c.swapchain)
++	defer C.free(unsafe.Pointer(swapchainSlot))
++	waitStageSlot := cSlot(C.VkPipelineStageFlags(C.VK_PIPELINE_STAGE_TRANSFER_BIT))
++	defer C.free(unsafe.Pointer(waitStageSlot))
++
++	res := C.vkAcquireNextImageKHR(c.device, c.swapchain, C.uint64_t(100_000_000), c.semAval[slot], nil, idxSlot)
++	if res == C.VK_TIMEOUT {
++		return nil
++	}
++	if res != C.VK_SUCCESS && res != C.VK_SUBOPTIMAL_KHR {
++		return fmt.Errorf("vkAcquireNextImageKHR -> %d", int(res))
++	}
++	idx := *idxSlot
++
++	semDoneSlot := cSlot(c.semDone[idx])
++	defer C.free(unsafe.Pointer(semDoneSlot))
++
++	cmd := c.cmdBufs[slot]
++	if res := C.vkResetCommandBuffer(cmd, 0); res != C.VK_SUCCESS {
++		return fmt.Errorf("vkResetCommandBuffer -> %d", int(res))
++	}
++	var bi C.VkCommandBufferBeginInfo
++	bi.sType = C.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
++	bi.flags = C.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
++	if r := C.vkBeginCommandBuffer(cmd, &bi); r != C.VK_SUCCESS {
++		return fmt.Errorf("vkBeginCommandBuffer -> %d", int(r))
++	}
++
++	oldLayout := c.layouts[idx]
++	rangeSlot := cSlot(C.VkImageSubresourceRange{
++		aspectMask:     C.VkImageAspectFlags(C.VK_IMAGE_ASPECT_COLOR_BIT),
++		baseMipLevel:   0,
++		levelCount:     1,
++		baseArrayLayer: 0,
++		layerCount:     1,
++	})
++	defer C.free(unsafe.Pointer(rangeSlot))
++
++	toDst := C.VkImageMemoryBarrier{
++		sType:               C.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++		srcAccessMask:       0,
++		dstAccessMask:       C.VkAccessFlags(C.VK_ACCESS_TRANSFER_WRITE_BIT),
++		oldLayout:           oldLayout,
++		newLayout:           C.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		srcQueueFamilyIndex: C.VK_QUEUE_FAMILY_IGNORED,
++		dstQueueFamilyIndex: C.VK_QUEUE_FAMILY_IGNORED,
++		image:               c.images[idx],
++		subresourceRange:    *rangeSlot,
++	}
++	C.vkCmdPipelineBarrier(cmd,
++		C.VkPipelineStageFlags(C.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
++		C.VkPipelineStageFlags(C.VK_PIPELINE_STAGE_TRANSFER_BIT),
++		0, 0, nil, 0, nil, 1, &toDst)
++
++	region := C.VkBufferImageCopy{
++		bufferOffset:      0,
++		bufferRowLength:   0,
++		bufferImageHeight: 0,
++		imageSubresource: C.VkImageSubresourceLayers{
++			aspectMask:     C.VkImageAspectFlags(C.VK_IMAGE_ASPECT_COLOR_BIT),
++			mipLevel:       0,
++			baseArrayLayer: 0,
++			layerCount:     1,
++		},
++		imageOffset: C.VkOffset3D{x: 0, y: 0, z: 0},
++		imageExtent: C.VkExtent3D{width: c.extent.width, height: c.extent.height, depth: 1},
++	}
++	C.vkCmdCopyBufferToImage(cmd, c.stage[slot].buf, c.images[idx],
++		C.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region)
++
++	toPresent := C.VkImageMemoryBarrier{
++		sType:               C.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++		srcAccessMask:       C.VkAccessFlags(C.VK_ACCESS_TRANSFER_WRITE_BIT),
++		dstAccessMask:       0,
++		oldLayout:           C.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++		newLayout:           C.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++		srcQueueFamilyIndex: C.VK_QUEUE_FAMILY_IGNORED,
++		dstQueueFamilyIndex: C.VK_QUEUE_FAMILY_IGNORED,
++		image:               c.images[idx],
++		subresourceRange:    *rangeSlot,
++	}
++	C.vkCmdPipelineBarrier(cmd,
++		C.VkPipelineStageFlags(C.VK_PIPELINE_STAGE_TRANSFER_BIT),
++		C.VkPipelineStageFlags(C.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT),
++		0, 0, nil, 0, nil, 1, &toPresent)
++
++	if r := C.vkEndCommandBuffer(cmd); r != C.VK_SUCCESS {
++		return fmt.Errorf("vkEndCommandBuffer -> %d", int(r))
++	}
++	c.layouts[idx] = C.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
++
++	var submit C.VkSubmitInfo
++	submit.sType = C.VK_STRUCTURE_TYPE_SUBMIT_INFO
++	submit.waitSemaphoreCount = 1
++	submit.pWaitSemaphores = semAvalSlot
++	submit.pWaitDstStageMask = waitStageSlot
++	submit.commandBufferCount = 1
++	submit.pCommandBuffers = cmdBufSlot
++	submit.signalSemaphoreCount = 1
++	submit.pSignalSemaphores = semDoneSlot
++	if r := C.vkQueueSubmit(c.queue, 1, &submit, fenceSlot); r != C.VK_SUCCESS {
++		return fmt.Errorf("vkQueueSubmit -> %d", int(r))
++	}
++
++	var pi C.VkPresentInfoKHR
++	pi.sType = C.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR
++	pi.waitSemaphoreCount = 1
++	pi.pWaitSemaphores = semDoneSlot
++	pi.swapchainCount = 1
++	pi.pSwapchains = swapchainSlot
++	pi.pImageIndices = idxSlot
++	if r := C.vkQueuePresentKHR(c.queue, &pi); r != C.VK_SUCCESS && r != C.VK_SUBOPTIMAL_KHR {
++		return fmt.Errorf("vkQueuePresentKHR -> %d", int(r))
++	}
++	return nil
++}
++
++func (c *vkCtx) destroy() {
++	if c.device != nil {
++		C.vkDeviceWaitIdle(c.device)
++	}
++	for i := range c.stage {
++		if c.stage[i].ptr != nil {
++			C.vkUnmapMemory(c.device, c.stage[i].mem)
++			c.stage[i].ptr = nil
++		}
++		if c.stage[i].buf != nil {
++			C.vkDestroyBuffer(c.device, c.stage[i].buf, nil)
++			c.stage[i].buf = nil
++		}
++		if c.stage[i].mem != nil {
++			C.vkFreeMemory(c.device, c.stage[i].mem, nil)
++			c.stage[i].mem = nil
++		}
++	}
++	for i := 0; i < framesInFlight; i++ {
++		if c.semAval[i] != nil {
++			C.vkDestroySemaphore(c.device, c.semAval[i], nil)
++			c.semAval[i] = nil
++		}
++		if c.fence[i] != nil {
++			C.vkDestroyFence(c.device, c.fence[i], nil)
++			c.fence[i] = nil
++		}
++	}
++	for _, s := range c.semDone {
++		C.vkDestroySemaphore(c.device, s, nil)
++	}
++	c.semDone = nil
++	if c.cmdPool != nil {
++		C.vkDestroyCommandPool(c.device, c.cmdPool, nil)
++		c.cmdPool = nil
++	}
++	if c.swapchain != nil {
++		C.vkDestroySwapchainKHR(c.device, c.swapchain, nil)
++		c.swapchain = nil
++	}
++	if c.device != nil {
++		C.vkDestroyDevice(c.device, nil)
++		c.device = nil
++	}
++	if c.surface != nil && c.instance != nil {
++		C.vkDestroySurfaceKHR(c.instance, c.surface, nil)
++		c.surface = nil
++	}
++	if c.instance != nil {
++		C.vkDestroyInstance(c.instance, nil)
++		c.instance = nil
++	}
++}
+diff --git a/ohoshost/ohoshost.go b/ohoshost/ohoshost.go
+new file mode 100644
+index 0000000..a60fea3
+--- /dev/null
++++ b/ohoshost/ohoshost.go
+@@ -0,0 +1,74 @@
++// Package ohoshost re-exports the HarmonyOS platform backend entry points for
++// applications outside the viva module (which cannot import viva/internal).
++package ohoshost
++
++import (
++	"unsafe"
++
++	"github.com/vivaui/viva/gfx"
++	"github.com/vivaui/viva/internal/platform/ohos"
++)
++
++func SetSurface(window uintptr, width, height int) { ohos.SetSurface(window, width, height) }
++func Quit()                                        { ohos.Quit() }
++func Resize(windowID, width, height int)           { ohos.Resize(windowID, width, height) }
++func PointerEx(windowID, kind, button, device int, x, y, screenX, screenY float64, mods uint8, pointerID int32) {
++	ohos.PointerEx(windowID, kind, button, device, x, y, screenX, screenY, mods, pointerID)
++}
++func Key(windowID int, pressed bool, keyCode int32, mods uint8, unicode int32, capsLock, numLock, scrollLock bool) {
++	ohos.Key(windowID, pressed, keyCode, mods, unicode, capsLock, numLock, scrollLock)
++}
++func Scroll(windowID int, x, y, dx, dy float64, mods uint8, precise bool, phase uint8) {
++	ohos.Scroll(windowID, x, y, dx, dy, mods, precise, phase)
++}
++func WindowSurface(windowID int, window uintptr, width, height int) {
++	ohos.WindowSurface(windowID, window, width, height)
++}
++func WindowClosed(windowID int) { ohos.WindowClosed(windowID) }
++func TextInputMeta(windowID int) string { return ohos.TextInputMeta(windowID) }
++func TextInputValue(windowID int) string { return ohos.TextInputValue(windowID) }
++func TextInputEvent(windowID, kind int, value string, selStart, selEnd int, previewValue string, previewOffset int) {
++	ohos.TextInputEvent(windowID, kind, value, selStart, selEnd, previewValue, previewOffset)
++}
++func SetHostCallSink(fn unsafe.Pointer) { ohos.SetHostCallSink(fn) }
++func SetWindowActionSink(fn unsafe.Pointer) { ohos.SetWindowActionSink(fn) }
++func SetMaximized(maximized bool) { ohos.SetMaximized(maximized) }
++func SetAppearance(dark bool) { ohos.SetAppearance(dark) }
++func SetDisplayScale(scale float64) { ohos.SetDisplayScale(scale) }
++func SetLogger(fn func(format string, args ...any)) { ohos.SetLogger(fn) }
++func DebugStats() string { return ohos.DebugStats() }
++func DebugTextMetrics() string { return ohos.DebugTextMetrics() }
++func CallHost(method string, fields ...string) (int, []string, error) {
++	return ohos.CallHost(method, fields...)
++}
++
++func StatusBarClick()             { ohos.StatusBarClick() }
++func StatusBarMenu(code string)   { ohos.StatusBarMenu(code) }
++
++// RequestPublicDirs asks the host to request the public Documents/Download
++// directory runtime permissions; true when granted.
++func RequestPublicDirs() bool {
++	status, fields, err := ohos.CallHost("requestPublicDirs")
++	return err == nil && status == 0 && len(fields) > 0 && fields[0] == "1"
++}
++
++func A11yCount() int { return ohos.A11yCount() }
++func A11yID(index int) uint64 { return ohos.A11yID(index) }
++func A11yRole(index int) int { return ohos.A11yRole(index) }
++func A11yFlags(index int) int { return ohos.A11yFlags(index) }
++func A11yX(index int) float64 { return ohos.A11yX(index) }
++func A11yY(index int) float64 { return ohos.A11yY(index) }
++func A11yWidth(index int) float64 { return ohos.A11yWidth(index) }
++func A11yHeight(index int) float64 { return ohos.A11yHeight(index) }
++func A11yText(index, kind int) string { return ohos.A11yText(index, kind) }
++func A11yContainer(index int) int { return ohos.A11yContainer(index) }
++func A11yIndexOfID(id uint64) int { return ohos.A11yIndexOfID(id) }
++func A11yFindText(text string, start int) int { return ohos.A11yFindText(text, start) }
++func A11yFocusedIndex() int { return ohos.A11yFocusedIndex() }
++func A11yNextFocus(index int, forward bool) int { return ohos.A11yNextFocus(index, forward) }
++func A11yAction(nodeID uint64, action int, number float64, text string, start, end int32) bool {
++	return ohos.A11yAction(nodeID, action, number, text, start, end)
++}
++
++// keep gfx referenced if a future wrapper returns its types.
++var _ = gfx.LockKeys{}

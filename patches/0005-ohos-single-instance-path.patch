@@ -1,0 +1,17 @@
+diff --git a/cmd/motty/launch.go b/cmd/motty/launch.go
+index 735091c5..05ce7a71 100644
+--- a/cmd/motty/launch.go
++++ b/cmd/motty/launch.go
+@@ -89,6 +89,12 @@ func canonicalPathWith(path string, evalSymlinks func(string) (string, error)) (
+ 	if err != nil {
+ 		return "", err
+ 	}
++	// OHOS-PATCH(0005): the HarmonyOS app sandbox rejects readdir("/"), which
++	// canonicalExistingCase walks from the root; the ohos host already runs one
++	// copy per ability, so use the cleaned absolute path without that walk.
++	if os.Getenv("VIVA_OHOS_RUNTIME") != "" {
++		return filepath.Clean(absolute), nil
++	}
+ 
+ 	var missing []string
+ 	current := absolute

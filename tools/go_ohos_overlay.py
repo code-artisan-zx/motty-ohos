@@ -11,7 +11,7 @@ Go 的 c-shared 库在 OHOS 上由 appspawn 用 dlopen 加载，会在 musl 上�
    重定位 —— `dlopen` 直接失败：
    `Error relocating libX.so: initial-exec TLS resolves to dynamic definition`。
    补丁：`runtime/tls_arm64.s` 的 load_g/save_g 改调 C 侧 `mottyLoadG`/`mottySaveG`
-   （`__thread`，走 dynamic TLS）。C 侧实现见 tools/ohos_ncp/ohos_ncp_shim.c。
+   （`__thread`，走 dynamic TLS）。C 侧实现见 tools/ohos_native/tls_shim.c。
 
 2. **argc/argv 是垃圾**：`_rt0_arm64_lib` 假设加载器按 C ABI 把 argc/argv 放在
    R0/R1；musl 调 init_array 时不传，`runtime.args` 会去扫垃圾指针 → SIGSEGV。
@@ -19,12 +19,11 @@ Go 的 c-shared 库在 OHOS 上由 appspawn 用 dlopen 加载，会在 musl 上�
    `argv=["motty-relay",NULL] envp=[NULL] auxv=[AT_NULL]`；Go 的 sysargs 发现
    auxv 为空会自动回退读 /proc/self/auxv，真实 auxv 不丢。
 
-3. **NCP 入口注入（--inject-driver）**：`//go:build ohos_ncp` 的 `ohos_ncp.go`
-   与 `ohos_ncp_shim.c` 用 `-overlay` 虚拟注入 relay 包目录，既不污染上游源码树，
-   `git status` 也保持干净（磁盘上已有同名文件则以磁盘为准）。
+3. **原生 Viva 入口注入（--inject-native）**：`tools/ohos_native/` 的 `ohos_entry.go`
+   与 `tls_shim.c` 用 `-overlay` 虚拟注入 `work/cmd/motty`，不污染上游源码树。
 
 用法：
-    python3 tools/go_ohos_overlay.py [--out DIR] [--inject-driver DIR]
+    python3 tools/go_ohos_overlay.py [--out DIR] [--inject-native DIR]
 输出：
     DIR/asm_arm64.patched.s, DIR/tls_arm64.patched.s, DIR/overlay.json
 （DIR 默认 .tmp/go-ohos-overlay）
@@ -146,7 +145,7 @@ def patch(path: pathlib.Path, replacements: list[tuple[str, str]]) -> str:
     return text
 
 
-NCP_FILES = ("ohos_ncp.go", "ohos_ncp_shim.c")
+NATIVE_FILES = ("ohos_entry.go", "tls_shim.c")
 
 
 def main() -> int:
@@ -154,9 +153,9 @@ def main() -> int:
     parser.add_argument("--out", default=None, help="输出目录（默认 <repo>/.tmp/go-ohos-overlay）")
     parser.add_argument("--goroot", default=None, help="GOROOT（默认取 go env GOROOT）")
     parser.add_argument(
-        "--inject-driver",
+        "--inject-native",
         default=None,
-        help="把 tools/ohos_ncp/ 下的 NCP 入口文件以 overlay 方式注入该包目录（如 work/cmd/motty-relay）",
+        help="把 tools/ohos_native/ 下的原生 Viva 入口/TLS 垫片以 overlay 方式注入该包目录（如 work/cmd/motty）",
     )
     args = parser.parse_args()
 
@@ -201,19 +200,16 @@ def main() -> int:
         str(asm_src): str(asm_out),
     }
 
-    if args.inject_driver:
-        pkg_dir = pathlib.Path(args.inject_driver).resolve()
+    if args.inject_native:
+        pkg_dir = pathlib.Path(args.inject_native).resolve()
         if not pkg_dir.is_dir():
             raise SystemExit(f"找不到目标包目录：{pkg_dir}")
-        ncp_dir = repo / "tools" / "ohos_ncp"
-        for name in NCP_FILES:
-            source = ncp_dir / name
+        native_dir = repo / "tools" / "ohos_native"
+        for name in NATIVE_FILES:
+            source = native_dir / name
             if not source.is_file():
-                raise SystemExit(f"找不到 NCP 入口文件：{source}")
+                raise SystemExit(f"找不到原生 Viva 入口文件：{source}")
             target = pkg_dir / name
-            if target.exists():
-                print(f"inject: {name} 已存在于目标目录，跳过（以磁盘为准）")
-                continue
             replace[str(target)] = str(source)
             print(f"inject: {target} -> {source}")
 

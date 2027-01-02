@@ -6,7 +6,7 @@
 #   sh tools/sync-upstream.sh v0.5.15 --dry-run  只看能不能 apply，不动工作树
 #
 # 做的事：mirror 拉新 tag → work 重置到该 tag → 按 patches/series 依次 apply -3
-#        → 接缝审计 → 出报告。**不编译**，编译另跑（见 build.sh）。
+#        → 接缝审计 → 出报告。**不编译**，编译另跑（见 tools/build-motty-native.sh）。
 #
 # 设计要点（沿用同类项目的经验）：
 #   · mirror 是裸镜像（git clone --mirror），只负责 fetch，永不 checkout。
@@ -99,4 +99,4 @@ if [ $FAIL -gt 0 ]; then
   echo "  2. 上游自己做了这件事 → 删掉该补丁 + 从 series 移除 + REGISTRY 记一行「由上游 vX 取代」"
   exit 2
 fi
-echo "补丁栈已应用（待实现条目已跳过）。下一步：. ./env-ohos.sh && sh tools/check-anchors.sh"
+echo "补丁栈已应用。下一步：sh tools/sync-viva.sh && sh tools/build-motty-native.sh all"
